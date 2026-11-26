@@ -12,10 +12,17 @@ name: ai-smetchik
 
 services:
 
-  tunnel:
-    image: cloudflare/cloudflared:latest
+  caddy:
+    image: caddy:2-alpine
     restart: unless-stopped
-    command: ["tunnel", "--url", "http://frontend:8080"]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
     depends_on:
       frontend:
         condition: service_healthy
@@ -235,3 +242,5 @@ volumes:
   requests_data:
   pgdata:
   prices_pgdata:
+  caddy_data:
+  caddy_config:

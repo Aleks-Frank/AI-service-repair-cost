@@ -1,0 +1,9 @@
+ai-service-repair-cost.ru {
+    encode gzip zstd
+    reverse_proxy frontend:8080
+}
+
+
+www.ai-service-repair-cost.ru {
+    redir https://ai-service-repair-cost.ru{uri} permanent
+}
