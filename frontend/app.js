@@ -3,8 +3,12 @@
 const $ = id => document.getElementById(id);
 const selected = [];
 const MAX_IMAGES = 4;
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_SOURCE_BYTES = 25 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
+const initialOutput = $('output').innerHTML;
+let preparing = false;
+let submitting = false;
 const READY = new Set(['result_ready', 'sending', 'delivered', 'delivery_failed']);
 const STATUS_LABELS = {
   queued: 'Заявка в очереди…',
@@ -14,7 +18,10 @@ const STATUS_LABELS = {
 const ERRORS = {
   invalid_credentials: 'Неверный API-ключ. Проверьте настройки подключения.',
   authentication_not_configured: 'На backend не настроен API_KEY.',
-  invalid_image: 'Нужны JPG, PNG или WEBP до 5 МиБ и 16 мегапикселей.',
+  invalid_image: 'Не удалось прочитать фотографию. Файл повреждён или передан некорректно.',
+  image_too_large: 'Размер фотографии превышает 5 МиБ. Загрузите её заново через форму.',
+  image_too_many_pixels: 'Разрешение фотографии превышает 16 мегапикселей. Загрузите её заново через форму.',
+  unsupported_image_format: 'Формат фотографии не поддерживается. Нужны JPG, PNG или WEBP.',
   invalid_agent_input: 'Добавьте описание до 4000 символов или до 4 фотографий.',
   llm_failed: 'Ошибка LLM-сервиса. Проверьте его логи.',
   ml_failed: 'Ошибка сервиса эмбеддингов. Проверьте его логи.',
@@ -34,21 +41,85 @@ function showError(message) {
   $('formError').innerHTML = '<div class="error">' + esc(message) + '</div>';
 }
 
-function addFiles(files) {
-  $('formError').innerHTML = '';
-  for (const file of files) {
-    if (selected.length >= MAX_IMAGES) {
-      showError('Можно загрузить не более 4 фотографий.');
-      break;
+function updateControls() {
+  const busy = preparing || submitting;
+  $('submit').disabled = busy;
+  $('newRequest').disabled = busy;
+  $('files').disabled = busy;
+  $('description').disabled = busy;
+  $('drop').setAttribute('aria-disabled', String(busy));
+  $('drop').tabIndex = busy ? -1 : 0;
+  $('thumbs').querySelectorAll('button').forEach(button => { button.disabled = busy; });
+  $('submit').textContent = preparing ? 'Подготавливаем фотографии…'
+    : submitting ? 'Рассчитываем…' : 'Рассчитать стоимость →';
+}
+
+async function preparePhoto(file) {
+  if (file.size > MAX_SOURCE_BYTES) throw new Error('Файл больше 25 МиБ. Уменьшите исходное фото.');
+  const header = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  const jpeg = header[0] === 255 && header[1] === 216 && header[2] === 255;
+  const png = [137, 80, 78, 71, 13, 10, 26, 10].every((byte, i) => header[i] === byte);
+  const webp = String.fromCharCode(...header.slice(0, 4)) === 'RIFF'
+    && String.fromCharCode(...header.slice(8, 12)) === 'WEBP';
+  if (!jpeg && !png && !webp) throw new Error('Нужен файл JPG, PNG или WEBP. Изменение расширения не меняет формат.');
+  const type = jpeg ? 'image/jpeg' : png ? 'image/png' : 'image/webp';
+  const photo = new File([file], file.name, { type });
+  const url = URL.createObjectURL(photo);
+  const img = new Image();
+  try {
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error('Не удалось прочитать фото. Возможно, файл повреждён.'));
+      img.src = url;
+    });
+    const pixels = img.naturalWidth * img.naturalHeight;
+    if (!pixels || pixels > 50_000_000) throw new Error('Фото должно быть не больше 50 мегапикселей. Уменьшите разрешение.');
+    if (photo.size <= MAX_IMAGE_BYTES && pixels <= 16_000_000) return photo;
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 2560 / Math.max(img.naturalWidth, img.naturalHeight));
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Браузер не смог подготовить фото. Попробуйте уменьшить файл вручную.');
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(img, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.9, 0.8, 0.7, 0.6]) {
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+      if (!blob) throw new Error('Не удалось уменьшить фото. Попробуйте другой файл.');
+      if (blob.size <= MAX_IMAGE_BYTES) return new File([blob], file.name, { type: 'image/jpeg' });
     }
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)
-        || file.size > MAX_IMAGE_BYTES) {
-      showError('Поддерживаются JPG, PNG и WEBP до 5 МиБ на файл.');
-      continue;
-    }
-    selected.push(file);
+    throw new Error('Не удалось уменьшить фото до нужного размера. Уменьшите его вручную.');
+  } finally {
+    URL.revokeObjectURL(url);
   }
-  renderThumbs();
+}
+
+async function addFiles(files) {
+  if (preparing || submitting) return;
+  const pending = Array.from(files);
+  preparing = true;
+  updateControls();
+  $('formError').innerHTML = '';
+  const errors = [];
+  try {
+    for (const file of pending) {
+      if (selected.length >= MAX_IMAGES) {
+        errors.push('Можно загрузить не более 4 фотографий.');
+        break;
+      }
+      try {
+        selected.push(await preparePhoto(file));
+      } catch (error) {
+        errors.push(file.name + ': ' + error.message);
+      }
+    }
+    renderThumbs();
+    if (errors.length) showError(errors.join('\n'));
+  } finally {
+    preparing = false;
+    updateControls();
+  }
 }
 
 function renderThumbs() {
@@ -64,7 +135,11 @@ function renderThumbs() {
     const button = document.createElement('button');
     button.textContent = '×';
     button.setAttribute('aria-label', 'Удалить фото');
-    button.onclick = () => { selected.splice(index, 1); renderThumbs(); };
+    button.onclick = () => {
+      if (preparing || submitting) return;
+      selected.splice(index, 1);
+      renderThumbs();
+    };
     element.append(img, button);
     $('thumbs').append(element);
   });
@@ -161,9 +236,22 @@ async function waitForResult(id, key) {
   throw new Error('Время ожидания истекло. Заявка может продолжать обрабатываться.');
 }
 
-$('drop').onclick = () => $('files').click();
+$('newRequest').onclick = () => {
+  if (preparing || submitting) return;
+  selected.length = 0;
+  $('files').value = '';
+  $('description').value = '';
+  $('formError').innerHTML = '';
+  $('drop').classList.remove('over');
+  renderThumbs();
+  $('output').className = 'empty';
+  $('output').innerHTML = initialOutput;
+  $('description').focus();
+};
+
+$('drop').onclick = () => { if (!preparing && !submitting) $('files').click(); };
 $('drop').onkeydown = event => {
-  if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); $('files').click(); }
+  if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); $('drop').click(); }
 };
 $('files').onchange = event => { addFiles(event.target.files); event.target.value = ''; };
 $('drop').ondragover = event => { event.preventDefault(); $('drop').classList.add('over'); };
@@ -173,6 +261,7 @@ $('drop').ondrop = event => {
 };
 
 $('submit').onclick = async () => {
+  if (preparing || submitting) return;
   const description = $('description').value.trim();
   const key = $('apiKey').value.trim();
   if (!selected.length && !description) { showError('Добавьте хотя бы фотографию или описание.'); return; }
@@ -184,7 +273,8 @@ $('submit').onclick = async () => {
     return;
   }
   $('formError').innerHTML = '';
-  $('submit').disabled = true;
+  submitting = true;
+  updateControls();
   loading('Отправляем заявку…');
   let id = '';
   try {
@@ -201,10 +291,11 @@ $('submit').onclick = async () => {
   } catch (error) {
     $('output').className = 'empty';
     $('output').innerHTML = '<div class="symbol">!</div><strong>Не удалось получить смету</strong>'
-      + '<p>Проверьте ключ API и логи сервисов.</p>'
+      + '<p>' + esc(error.message) + '</p>'
       + (id ? '<p class="muted">ID заявки: ' + esc(id) + '</p>' : '');
     showError(error.message + (id ? '\nID заявки: ' + id : ''));
   } finally {
-    $('submit').disabled = false;
+    submitting = false;
+    updateControls();
   }
 };

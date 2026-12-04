@@ -41,15 +41,21 @@ class AgentInput(BaseModel):
         for encoded in self.images:
             try:
                 data = base64.b64decode(encoded, validate=True)
-                if not data or len(data) > 5_242_880:
-                    raise ValueError("Invalid image size")
+                if not data:
+                    raise ValueError("Empty image")
+                if len(data) > 5_242_880:
+                    raise ServiceError(422, "image_too_large", "Image exceeds 5 MiB")
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", Image.DecompressionBombWarning)
                     with Image.open(io.BytesIO(data)) as image:
                         if image.format not in {"JPEG", "PNG", "WEBP"}:
-                            raise ValueError("Unsupported image format")
+                            raise ServiceError(
+                                422, "unsupported_image_format", "Use JPEG, PNG or WebP"
+                            )
                         if image.width * image.height > 16_000_000:
-                            raise ValueError("Too many pixels")
+                            raise ServiceError(
+                                422, "image_too_many_pixels", "Image exceeds 16 MP"
+                            )
                         image.verify()
             except (
                 ValueError,
@@ -59,7 +65,7 @@ class AgentInput(BaseModel):
                 Image.DecompressionBombWarning,
             ):
                 raise ServiceError(
-                    422, "invalid_image", "Use base64 JPEG, PNG or WebP, up to 5 MiB and 16 MP"
+                    422, "invalid_image", "Invalid base64 or damaged image"
                 ) from None
             images.append(data)
         return images
