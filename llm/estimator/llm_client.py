@@ -32,7 +32,7 @@ class LLMServiceClient:
             timeout_s — таймаут одного запроса (генерация длинного JSON занимает минуты).
         Возвращает: ничего.
         """
-        self._http = httpx.Client(base_url=base_url, timeout=timeout_s)
+        self._http = httpx.Client(base_url=base_url, timeout=timeout_s, trust_env=False)
 
     def close(self) -> None:
         self._http.close()
@@ -52,8 +52,7 @@ class LLMServiceClient:
             user_prompt — данные заявки;
             images — фотографии (байты JPEG/PNG);
             max_new_tokens — максимальная длина ответа в токенах;
-            schema — JSON-схема ответа; локальный сервис её не использует (схема уже в тексте промпта),
-                а API со строгим режимом (GigaChat) — передаёт модели.
+            schema — JSON-схема ответа; локальный сервис её не использует (схема уже в тексте промпта).
         Возвращает: текст ответа модели.
         Исключения: InputTooLong (HTTP 413), LLMServiceError (прочие ошибки).
         """

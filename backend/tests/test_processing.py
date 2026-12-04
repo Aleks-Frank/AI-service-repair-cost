@@ -100,6 +100,45 @@ def test_images_and_object_context_reach_agent(client_factory, headers):
     assert "ХВС" in agent.calls[0].description_with_context()
 
 
+@pytest.mark.parametrize("format", ["JPEG", "PNG", "WEBP"])
+def test_supported_photo_formats_reach_agent(client_factory, headers, format):
+    image = io.BytesIO()
+    Image.new("RGB", (40, 30), "white").save(image, format=format)
+    agent = RecordingAgent()
+    client = client_factory(agent=agent, ai_enabled=True, ai_poll_seconds=0.01)
+    response = client.post(
+        "/api/v1/requests",
+        headers=headers,
+        json={"data": {"images": [base64.b64encode(image.getvalue()).decode()]}},
+    )
+    assert response.status_code == 202
+    wait_for_status(client, headers, response.json()["request_id"], "result_ready")
+    assert agent.calls[0].image_bytes() == [image.getvalue()]
+
+
+@pytest.mark.parametrize(
+    "format,size,padding,code",
+    [
+        ("JPEG", (20, 20), 5_242_880, "image_too_large"),
+        ("JPEG", (4001, 4000), 0, "image_too_many_pixels"),
+        ("GIF", (20, 20), 0, "unsupported_image_format"),
+    ],
+)
+def test_photo_limits_report_specific_reason(client_factory, headers, format, size, padding, code):
+    image = io.BytesIO()
+    Image.new("RGB", size, "white").save(image, format=format)
+    encoded = base64.b64encode(image.getvalue() + b"\0" * padding).decode()
+    agent = RecordingAgent()
+    client = client_factory(agent=agent, ai_enabled=True)
+    response = client.post(
+        "/api/v1/requests", headers=headers, json={"data": {"images": [encoded]}}
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == code
+    assert client.get("/api/v1/requests", headers=headers).json()["items"] == []
+    assert not agent.calls
+
+
 @pytest.mark.parametrize(
     "data,code",
     [

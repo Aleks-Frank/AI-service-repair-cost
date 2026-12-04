@@ -41,15 +41,21 @@ class AgentInput(BaseModel):
         for encoded in self.images:
             try:
                 data = base64.b64decode(encoded, validate=True)
-                if not data or len(data) > 5_242_880:
-                    raise ValueError("Invalid image size")
+                if not data:
+                    raise ValueError("Empty image")
+                if len(data) > 5_242_880:
+                    raise ServiceError(422, "image_too_large", "Image exceeds 5 MiB")
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", Image.DecompressionBombWarning)
                     with Image.open(io.BytesIO(data)) as image:
                         if image.format not in {"JPEG", "PNG", "WEBP"}:
-                            raise ValueError("Unsupported image format")
+                            raise ServiceError(
+                                422, "unsupported_image_format", "Use JPEG, PNG or WebP"
+                            )
                         if image.width * image.height > 16_000_000:
-                            raise ValueError("Too many pixels")
+                            raise ServiceError(
+                                422, "image_too_many_pixels", "Image exceeds 16 MP"
+                            )
                         image.verify()
             except (
                 ValueError,
@@ -59,7 +65,7 @@ class AgentInput(BaseModel):
                 Image.DecompressionBombWarning,
             ):
                 raise ServiceError(
-                    422, "invalid_image", "Use base64 JPEG, PNG or WebP, up to 5 MiB and 16 MP"
+                    422, "invalid_image", "Invalid base64 or damaged image"
                 ) from None
             images.append(data)
         return images
@@ -110,12 +116,25 @@ class EstimatorAgent:
             connect_args={"connect_timeout": 10, "options": "-c statement_timeout=60000"},
         )
         self.sessions = sessionmaker(bind=self.engine, expire_on_commit=False)
+        self.prices_engine = create_engine(
+            URL.create(
+                "postgresql+psycopg",
+                username=self.rag.postgres_user,
+                password=self.rag.postgres_password,
+                host=self.rag.prices_host,
+                port=self.rag.prices_port,
+                database=self.rag.prices_db,
+            ),
+            pool_pre_ping=True,
+            connect_args={"connect_timeout": 10, "options": "-c statement_timeout=60000"},
+        )
+        self.prices_sessions = sessionmaker(bind=self.prices_engine, expire_on_commit=False)
 
     def __call__(self, data: AgentInput) -> dict:
         from llm.estimator.llm_client import InputTooLong, LLMServiceClient, LLMServiceError
         from llm.estimator.pipeline import analyze_case, prepare_image
         from rag.ml_client import MLServiceError, build_ml_client
-        from rag.retriever import HybridRetriever
+        from rag.retriever import HybridRetriever, MaterialRetriever
         from sqlalchemy.exc import SQLAlchemyError
 
         try:
@@ -131,6 +150,7 @@ class EstimatorAgent:
                 ml = build_ml_client(self.rag)
                 stack.callback(ml.close)
                 session = stack.enter_context(self.sessions())
+                prices_session = stack.enter_context(self.prices_sessions())
                 result, _ = analyze_case(
                     images,
                     data.description_with_context(),
@@ -139,6 +159,9 @@ class EstimatorAgent:
                     self.estimator.candidates_per_finding,
                     self.estimator.observation_max_tokens,
                     self.estimator.selection_max_tokens,
+                    material_retriever=MaterialRetriever(prices_session, ml, self.rag),
+                    material_candidates=self.estimator.material_candidates,
+                    material_selection_max_tokens=self.estimator.material_selection_max_tokens,
                 )
                 return result
         except InputTooLong:
@@ -152,3 +175,4 @@ class EstimatorAgent:
 
     def close(self) -> None:
         self.engine.dispose()
+        self.prices_engine.dispose()
