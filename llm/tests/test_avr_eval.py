@@ -79,3 +79,28 @@ def test_error_percentiles():
     total = aggregate({"a": exact, "b": double})["total"]
     assert total["mae_rub"] == 4808.5
     assert total["median_abs_pct"] == 50.0 and total["p90_abs_pct"] == 100.0
+
+
+def test_perception_and_material_money():
+    """Восприятие — по шаблонам дефектов эталона; избыток, разница цены и материалы при верных работах."""
+    gold = {**GOLD, "defects": [{"name": "лампа", "match": "ламп"}, {"name": "коробка", "match": "коробк"}]}
+    tr = {**trace("2-220"), "observations": {"findings": [{"object_name": "Лампа в холле", "visible_issue": "не горит"}]}}
+    est = estimate([("2-220", "2")], [], "417", "617")
+    est["materials"] = [{"name": "Лампа LED T8 G13", "amount_rub": "260"}, {"name": "Краска", "amount_rub": "500"}]
+    result = evaluate_request(est, tr, gold)
+    assert result["perception"] == {"n": 2, "recognized": 1}
+    assert result["materials"]["surplus_rub"] == 500.0 and result["materials"]["price_diff_rub"] == 60.0
+    metrics = aggregate({"a": result})
+    assert metrics["materials_when_works_ok"] == {"requests": 1, "n": 1, "tp": 1, "recall": 1.0}
+    assert metrics["materials_money"]["signed_error_rub"] == 560.0  # план 760 − мастер 200
+
+
+def test_iwape_counts_wrong_item_twice():
+    """IWAPE: неверная работа с той же ценой даёт ошибку дважды (пропуск + лишняя), WAPE суммы — ноль."""
+    gold = {**GOLD, "work_items": [{**GOLD["work_items"][0], "amount": 417.0}], "materials": []}
+    right = estimate([("2-220", "2")], [], "417", "417")
+    right["works"][0]["amount_rub"] = "417"
+    wrong = estimate([("2-218", "1")], [], "417", "417")
+    wrong["works"][0]["amount_rub"] = "417"
+    assert aggregate({"a": evaluate_request(right, trace("2-220"), gold)})["iwape"]["works_pct"] == 0.0
+    assert aggregate({"a": evaluate_request(wrong, trace("2-218"), gold)})["iwape"]["works_pct"] == 200.0

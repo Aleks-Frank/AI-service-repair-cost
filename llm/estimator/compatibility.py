@@ -119,13 +119,26 @@ def work_conflicts(operation: str, environment: str, work_name: str) -> list[str
     op_action = action_of(operation)
     work_action, obj = _action_and_object(work_name)
     if op_action and work_action and (op_action, work_action) in CONFLICTS:
-        reasons.append(CONFLICTS[(op_action, work_action)])
+        # Исключение: если операция="ремонт", а работа="установка", но наименование содержит
+        # признаки ремонтных операций (герметизация, крепление, заделка), это не противоречие.
+        # Пример: "1-261 Установка люков сантехнических: с креплением саморезами" для "ремонт люка".
+        if (op_action, work_action) == ("repair", "installation"):
+            repair_signs = re.search(r"герметиз|креплен|заделк|регулир|восстанов", work_name.lower())
+            if repair_signs:
+                pass  # Не отклоняем: это ремонтная установка
+            else:
+                reasons.append(CONFLICTS[(op_action, work_action)])
+        else:
+            reasons.append(CONFLICTS[(op_action, work_action)])
     # Масштаб: объект работы — деталь, а операция про узел целиком (и наоборот).
     if obj:
         op_parts, op_wholes = _scale(operation)
         obj_parts, obj_wholes = _scale(obj)
         if obj_parts & op_wholes and not obj_parts & op_parts:
-            reasons.append(f"работа над деталью («{obj}»), а нужна операция над узлом целиком")
+            # Исключение: ремонт/покраска узла целиком включает работу над его деталями
+            # ("ремонт светильника" → "замена ламп", "покраска двери" → "замена ручки" и т.д.)
+            if op_action not in ("repair", "painting"):
+                reasons.append(f"работа над деталью («{obj}»), а нужна операция над узлом целиком")
         # Узел вместо детали — противоречие только для замены/установки/демонтажа («замена прокладки» ≠
         # «смена крана»). Регулировка или ремонт узла целиком включает его детали («регулировка петли» —
         # «Комплексная регулировка двери»), поэтому для них правило не применяется.

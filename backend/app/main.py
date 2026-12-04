@@ -88,3 +88,7 @@ def create_app(
     application.include_router(webhooks.router, prefix="/api/v1")
     application.include_router(requests.router, prefix="/api/v1")
     return application
+
+
+# Global app instance for uvicorn
+app = create_app()

@@ -38,13 +38,110 @@ from llm.estimator.llm_client import InputTooLong, LLMServiceClient, LLMServiceE
 from llm.estimator.materials import collect_needs, price_materials
 from llm.estimator.lamp_defaults import apply_linear_lamp_default
 from llm.estimator.material_checklist import add_checklist_needs
+from llm.estimator.material_composition import add_composition_needs
 from llm.estimator.material_validation import attach_validation, validate_lines
 from llm.estimator.prompts import DEFECT_MATERIALS_PROMPT, OBSERVATION_PROMPT, SELECTION_PROMPT
-from llm.estimator.schemas import DefectMaterials, Finding, Observations, Selection
+from llm.estimator.schemas import DefectMaterials, Finding, Observations, Selection, WorkChoice
 
 logger = logging.getLogger(__name__)
 
 MAX_DESCRIPTION_CHARS = 4000
+
+
+def post_rerank_neighbors(selection: Selection, candidates: list[dict], finding_id: str, threshold: float = 0.10) -> None:
+    """Пересматривает выбор, если в ТОП-3 есть кандидат с score в пределах threshold от выбранного.
+
+    Логика:
+    - Если выбранная работа имеет score, и в ТОП-3 есть работа с score ≥ (selected_score - threshold)
+    - То рассматриваем её как потенциально более подходящую (логируем для анализа)
+
+    Принимает:
+        selection: Объект Selection с works и alternatives
+        candidates: Список кандидатов работ с retrieval_score
+        finding_id: ID дефекта для фильтрации
+        threshold: Порог разницы score (по умолчанию 0.10 = 10%)
+
+    Возвращает: None (модифицирует selection in-place при необходимости)
+    """
+    finding_candidates = [c for c in candidates if finding_id in c.get("finding_ids", [])]
+    if not finding_candidates:
+        return
+
+    finding_candidates.sort(key=lambda c: c.get("retrieval_score", 0), reverse=True)
+    top3 = finding_candidates[:3]
+
+    for i, choice in enumerate(list(selection.works)):
+        if choice.finding_id != finding_id:
+            continue
+
+        # Находим score выбранной работы
+        selected_score = None
+        for cand in finding_candidates:
+            if cand["work_id"] == choice.work_id:
+                selected_score = cand.get("retrieval_score", 0)
+                break
+
+        if selected_score is None:
+            # Выбранная работа не из кандидатов (например, 1-282 fallback)
+            continue
+
+        # Проверяем ТОП-3 на близкие score
+        for rank, neighbor in enumerate(top3, start=1):
+            if neighbor["work_id"] == choice.work_id:
+                continue  # Это та же работа
+
+            neighbor_score = neighbor.get("retrieval_score", 0)
+            score_diff = selected_score - neighbor_score
+
+            if 0 <= score_diff <= threshold:
+                # Сосед близок по score (в пределах threshold)
+                logger.warning(
+                    "post_rerank_neighbors: выбран %s (score=%.4f), но сосед %s (score=%.4f, rank=%d) близок (diff=%.4f ≤ %.2f) для %s",
+                    choice.work_id, selected_score, neighbor["work_id"], neighbor_score, rank, score_diff, threshold, finding_id
+                )
+                # Пока только логируем, не заменяем автоматически
+                # В будущем можно добавить LLM-переоценку между этими двумя
+
+
+def filter_sugar_282(selection: Selection, candidates: list[dict], finding_id: str) -> None:
+    """Убирает выбор 1-282, если есть кандидат в ТОП-1 и модель не обосновала отказ.
+
+    Принимает:
+        selection: Объект Selection с works и alternatives
+        candidates: Список кандидатов работ с retrieval_score
+        finding_id: ID дефекта для фильтрации
+
+    Возвращает: None (модифицирует selection in-place)
+    """
+    finding_candidates = [c for c in candidates if finding_id in c.get("finding_ids", [])]
+    if not finding_candidates:
+        return
+
+    finding_candidates.sort(key=lambda c: c.get("retrieval_score", 0), reverse=True)
+    top1 = finding_candidates[0]
+
+    for i, choice in enumerate(list(selection.works)):
+        if choice.work_id != UNIVERSAL_WORK_ID or choice.finding_id != finding_id:
+            continue
+
+        reason_lower = choice.reason.lower()
+        # Проверяем, что reason содержит достаточное обоснование (>80 символов и ключевые слова отказа)
+        if len(choice.reason) < 80 or not any(word in reason_lower for word in
+                                                ["не подходит", "другая операция", "неверн",
+                                                 "отличается", "не совпадает", "не соответствует"]):
+            selection.works[i] = WorkChoice(
+                work_id=top1["work_id"],
+                finding_id=choice.finding_id,
+                quantity=choice.quantity,
+                quantity_unit=choice.quantity_unit,
+                quantity_method=choice.quantity_method,
+                quantity_evidence=choice.quantity_evidence,
+                image_numbers=choice.image_numbers,
+                materials=choice.materials,
+                assumptions=choice.assumptions,
+                reason=f"Автозамена 1-282 → {top1['name']} (score={top1['retrieval_score']:.4f}, необоснованный отказ от кандидатов)"
+            )
+            logger.info("filter_sugar_282: заменена 1-282 на %s для %s (необоснованный отказ)", top1["work_id"], finding_id)
 
 
 class EmptySelection(ValueError):
@@ -144,6 +241,7 @@ def analyze_case(
     linear_lamp_default: bool = False,
     equipment_tariff_rub: float | None = None,
     equipment_tariff_unit: str = "смена",
+    use_pool_reranking: bool = False,
 ) -> tuple[dict, dict]:
     """Составляет черновик сметы по фотографиям одной заявки и необязательному описанию.
 
@@ -231,7 +329,9 @@ def analyze_case(
     logger.info("2/4 · Поиск расценок в RAG (по %s на дефект) и выбор работ…", per_finding)
     retrieval_log: dict[str, dict] = {}
     candidates = find_candidates(retriever, observations, per_finding=per_finding, log=retrieval_log,
-                                 description=description if search_by_description else None)
+                                 description=description if search_by_description else None,
+                                 use_pool_reranking=use_pool_reranking, llm=llm,
+                                 use_hyde=True, use_synonyms=True)
     parts: list[Selection] = []
     selection_raw: list[str] = []
     statuses: dict[str, dict] = {}
@@ -244,6 +344,10 @@ def analyze_case(
         logger.info("2/4 · Выбор работ: дефект %s из %s…", number, len(observations.findings))
         part, raw, state = select_for_finding(finding, observations, candidates, description, images, llm,
                                               selection_max_tokens, inspection)
+        # Фильтруем необоснованный выбор 1-282 (заменяем на ТОП-1, если reason недостаточный)
+        filter_sugar_282(part, candidates, finding.finding_id)
+        # Проверяем близких соседей по score (логируем для анализа)
+        post_rerank_neighbors(part, candidates, finding.finding_id, threshold=0.10)
         # Код проверяет явные противоречия «операция дефекта — расценка» и отметки модели «no».
         dropped = []
         for bucket in (part.works, part.alternatives):
@@ -343,6 +447,9 @@ def analyze_case(
         needs = collect_needs(selection, result["works"])
         # Чек-лист (EXP-C6): обязательные материалы по виду работы, если модель их не запросила.
         trace["checklist_needs"] = add_checklist_needs(needs, result["works"])
+        # Состав работы ПЗР (EXP-C9): что по составу ставится («с закреплением хомутом») — без модели.
+        trace["composition_needs"] = add_composition_needs(
+            needs, result["works"], {c["work_id"]: c.get("composition", "") for c in candidates})
         lines, not_found, material_trace = price_materials(
             needs, description, images, llm, material_retriever, material_candidates, material_selection_max_tokens,
         )
@@ -565,9 +672,23 @@ def suggest_defect_materials(
             continue
         finding = findings[choice.finding_id]
         numbers = [n for n in finding.image_numbers if 1 <= n <= len(images)]
+        # Расширенный контекст для подбора материалов:
+        # - operation: что нужно сделать (замена, ремонт, покраска)
+        # - environment: где объект (indoor/outdoor/unknown)
+        # - unmatched_explanation: почему не подошли кандидаты из справочника
+        defect_context = {
+            "object": finding.object_name,
+            "issue": finding.visible_issue,
+            "operation": finding.operation or "неизвестно",
+            "operation_status": finding.operation_status,
+            "environment": finding.environment,
+        }
+        if finding.possible_operations:
+            defect_context["possible_operations"] = finding.possible_operations
         payload = {
             "description": description or None,
-            "defect": {"object": finding.object_name, "issue": finding.visible_issue},
+            "defect": defect_context,
+            "unmatched_explanation": choice.reason,  # Почему кандидаты не подошли
         }
         try:
             answer, raw = llm.ask_json(DEFECT_MATERIALS_PROMPT, payload, [images[n - 1] for n in numbers],

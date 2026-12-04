@@ -44,6 +44,14 @@ class Finding(StrictModel):
     environment: Literal["indoor", "outdoor", "unknown"] = "unknown"
     # Что уточнить при осмотре (тип изделия, количество, высота и способ доступа…).
     questions: list[str] = Field(default_factory=list, max_length=4)
+    # --- Количество объектов (для умножения объёма работ и материалов). ---
+    # Количество однотипных объектов, требующих одной операции (4 светильника, 3 розетки, 5 плиток).
+    quantity: int = Field(default=1, ge=1, le=100)
+    # Источник: photo_count (посчитаны на фото), description (указано в тексте заявки),
+    # inspection (из комментария мастера), inferred (косвенно выведено), unknown (неизвестно, принято 1).
+    quantity_source: Literal["photo_count", "description", "inspection", "inferred", "unknown"] = "unknown"
+    # Откуда взято число: цитата из текста ИЛИ описание с фото ("Видно 4 светильника на фото 1, 2").
+    quantity_evidence: str = Field(default="", max_length=300)
 
 
 class Observations(StrictModel):
@@ -165,6 +173,7 @@ class DefectMaterials(StrictModel):
     """Материалы для устранения дефекта, у которого работа не определена («Ремонтные работы»)."""
 
     materials: list[MaterialNeed] = Field(default_factory=list, max_length=4)
+    reason: str = Field(default="", max_length=200)  # Почему именно эти материалы или почему пусто
 
 
 class MaterialSelection(StrictModel):

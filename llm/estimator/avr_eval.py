@@ -84,7 +84,11 @@ def run_config(depth: int, diagnostic_comment: bool) -> dict:
         "commit": _git("rev-parse", "HEAD").strip(),
         "working_tree_hash": hashlib.sha256(dirty.encode()).hexdigest()[:16] if dirty else "clean",
         "prompts_hash": hashlib.sha256(prompt_text.encode()).hexdigest()[:16],
-        "llm_model": _local_model_name(settings.llm_service_url),
+        "llm_model": {"openai": f"{settings.openai_model} ({settings.openai_base_url})",
+                      "opencode": f"opencode/{settings.opencode_model} (opencode run, текст заявки замаскирован)",
+                      "anthropic": f"{settings.anthropic_model} (Anthropic API, effort={settings.anthropic_effort or 'по умолчанию'}, "
+                                   "текст заявки замаскирован)"}
+                     .get(settings.llm_provider) or _local_model_name(settings.llm_service_url),
         "retrieval_depth": depth,
         "search_by_description": settings.search_by_description,
         "default_linear_lamps_common_areas": settings.default_linear_lamps_common_areas,
@@ -127,6 +131,7 @@ def run(out: Path, diagnostic_comment: bool = False) -> None:
     from llm.estimator.config import build_llm_client, get_estimator_settings
     from llm.estimator.depth_experiment import load_requests
     from llm.estimator.pipeline import analyze_case, prepare_image
+    from llm.estimator.redact import redact
     from rag.config import get_settings
     from rag.db import get_session_factory
     from rag.ml_client import build_ml_client
@@ -151,9 +156,13 @@ def run(out: Path, diagnostic_comment: bool = False) -> None:
                 continue
             images = [prepare_image(path.read_bytes(), settings.max_image_pixels) for path in request["photos"]]
             comment = master_comment(raw[request["name"]]) if diagnostic_comment else ""
+            description = request["description"]
+            if settings.llm_provider != "local":
+                # Во внешний сервис текст заявки уходит без адресов, телефонов и документов.
+                description, comment = redact(description), redact(comment)
             start = time.time()
             result, trace = analyze_case(
-                images, request["description"], llm, retriever, settings.candidates_per_finding,
+                images, description, llm, retriever, settings.candidates_per_finding,
                 settings.observation_max_tokens, settings.selection_max_tokens, materials,
                 settings.material_candidates, settings.material_selection_max_tokens,
                 settings.search_by_description, inspection=comment,
@@ -162,6 +171,11 @@ def run(out: Path, diagnostic_comment: bool = False) -> None:
                 equipment_tariff_unit=settings.aerial_platform_tariff_unit,
             )
             trace.update(elapsed_s=round(time.time() - start, 1), photo_manifest=request["photo_manifest"])
+            if hasattr(llm, "served_models"):
+                # Облачная модель: кто реально ответил (при отказе сервер может подменить модель) и токены.
+                trace["llm_served_models"], trace["llm_usage"] = sorted(set(llm.served_models)), dict(llm.usage)
+                llm.served_models.clear()
+                llm.usage.update(input_tokens=0, output_tokens=0)
             run_dir.mkdir(parents=True, exist_ok=True)
             (run_dir / "estimate.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             save_trace(run_dir, trace)
@@ -200,6 +214,7 @@ def evaluate_request(estimate: dict, trace: dict, gold: dict) -> dict:
     retrieved = [[item["work_id"] for item in state.get("retrieved", []) if item["work_id"] != UNIVERSAL][:TOP_K]
                  for state in trace.get("findings", {}).values()]
     ranks, works, quantities, hours = [], [], [], []
+    item_match: list[int | None] = []
     used: set[int] = set()
     for item in gold["work_items"]:
         if UNIVERSAL not in item["any_of"]:
@@ -208,6 +223,8 @@ def evaluate_request(estimate: dict, trace: dict, gold: dict) -> dict:
         exact = [i for i, code in enumerate(codes) if code in item["any_of"] and i not in used]
         related = [i for i, code in enumerate(codes) if code in item["related"] and i not in used]
         outcome = "exact" if exact else "related" if related else "missed"
+        # Для IWAPE: какая строка плана сопоставлена работе мастера (точная или родственная).
+        item_match.append(exact[0] if exact else related[0] if related else None)
         if exact:
             used.add(exact[0])
             predicted = _number(lines[exact[0]]["quantity"]) if lines[exact[0]]["quantity"] is not None else None
@@ -228,14 +245,22 @@ def evaluate_request(estimate: dict, trace: dict, gold: dict) -> dict:
                    "chosen_when_shown": sum(w["outcome"] == "exact" for w in shown)}
     # Материалы: материал плана засчитывается первому эталонному материалу, чей шаблон совпал.
     # Считаются сами по себе, независимо от того, угадана ли работа.
-    plan_materials = [line["name"].lower() for line in estimate.get("materials", [])]
+    plan_lines = estimate.get("materials", [])
+    plan_materials = [line["name"].lower() for line in plan_lines]
     matched_gold, false_materials = set(), []
-    for name in plan_materials:
+    plan_rub_by_gold: dict[int, float] = {}  # сумма плана по каждому совпавшему материалу мастера
+    surplus_rub = 0.0  # избыток: материалы плана, которых у мастера нет
+    for line, name in zip(plan_lines, plan_materials):
         hit = next((i for i, m in enumerate(gold["materials"]) if re.search(m["match"], name)), None)
         if hit is None:
             false_materials.append(name)
+            surplus_rub += _number(line.get("amount_rub"))
         else:
             matched_gold.add(hit)
+            plan_rub_by_gold[hit] = plan_rub_by_gold.get(hit, 0.0) + _number(line.get("amount_rub"))
+    # Цена отдельно от товара (замечание защиты): для совпавших материалов — разница «план − мастер»
+    # (выбор фасовки, поставщика, количества); несовпавшие — промах подбора (недостача / избыток).
+    price_diff_rub = sum(rub - _number(gold["materials"][i].get("amount")) for i, rub in plan_rub_by_gold.items())
     # Воронка материалов: requested — модель (или чек-лист) запросила материал этого вида;
     # found — поиск по прайсам вернул подходящий товар; in_plan — товар попал в смету.
     # Запрос короткий и с другим порядком слов («светодиодная лента» против шаблона «лента.*светодиод»),
@@ -249,6 +274,24 @@ def evaluate_request(estimate: dict, trace: dict, gold: dict) -> dict:
         material_funnel["requested"] += found or any(re.search(material["match"], q) for q in queries)
     # Недостача: сколько стоят у мастера материалы, которых нет в плане (нехватка хуже лишнего — работа встаёт).
     missed_rub = sum(_number(m.get("amount")) for i, m in enumerate(gold["materials"]) if i not in matched_gold)
+    # IWAPE — WAPE по позициям (строкам сметы): ошибки разных позиций не гасят друг друга, как в сумме.
+    # Сопоставленная пара — |план − мастер|; пропущенная позиция мастера — её сумма целиком;
+    # лишняя позиция плана — её сумма целиком. Техника не входит (её тарифа в плане нет).
+    work_abs = sum(abs(_number(lines[i].get("amount_rub")) - _number(item.get("amount"))) if i is not None
+                   else _number(item.get("amount")) for item, i in zip(gold["work_items"], item_match))
+    work_abs += sum(_number(line.get("amount_rub")) for i, line in enumerate(lines) if i not in item_match)
+    material_abs = sum(abs(plan_rub_by_gold[i] - _number(m.get("amount"))) if i in plan_rub_by_gold
+                       else _number(m.get("amount")) for i, m in enumerate(gold["materials"])) + surplus_rub
+    item_errors = {"works_abs": round(work_abs, 2), "works_fact": sum(_number(i.get("amount")) for i in gold["work_items"]),
+                   "materials_abs": round(material_abs, 2), "materials_fact": sum(_number(m.get("amount")) for m in gold["materials"])}
+    # Восприятие (этап «фото → описание», замечание защиты): назвала ли модель на этапе 1 предмет так,
+    # как его определил мастер. В эталоне у заявки — список шаблонов defects, по шаблону на дефект
+    # (ручная разметка эталона, одинаковая для любой модели).
+    finding_texts = [" ".join(str(f.get(k, "")) for k in ("object_name", "visible_issue", "operation")).lower()
+                     for f in (trace.get("observations") or {}).get("findings", [])]
+    defects = gold.get("defects", [])
+    perception = {"n": len(defects),
+                  "recognized": sum(any(re.search(d["match"], text) for text in finding_texts) for d in defects)}
     equipment = " ".join(item.get("name", "") for item in estimate.get("equipment_requirements", [])).lower()
     resources = [{"name": r["name"], "detected": bool(re.search(r["match"], equipment))} for r in gold["additional_resources"]]
     works_total, total = _number(estimate.get("works_total_rub")), _number(estimate.get("total_rub"))
@@ -264,7 +307,13 @@ def evaluate_request(estimate: dict, trace: dict, gold: dict) -> dict:
         "materials": {"tp": len(matched_gold), "fp": len(false_materials), "fn": len(gold["materials"]) - len(matched_gold),
                       "false": false_materials,
                       "missed": [m["name"] for i, m in enumerate(gold["materials"]) if i not in matched_gold],
-                      "missed_rub": round(missed_rub, 2), "gold_rub": _number(gold.get("materials_total"))},
+                      "missed_rub": round(missed_rub, 2), "gold_rub": _number(gold.get("materials_total")),
+                      "surplus_rub": round(surplus_rub, 2), "price_diff_rub": round(price_diff_rub, 2),
+                      "plan_rub": round(sum(_number(line.get("amount_rub")) for line in plan_lines), 2)},
+        # Все работы заявки угаданы точно — для полноты материалов «при верной работе».
+        "works_all_exact": all(w["outcome"] == "exact" for w in works),
+        "item_errors": item_errors,
+        "perception": perception,
         "work_funnel": work_funnel,
         "material_funnel": material_funnel,
         "resources": resources,
@@ -296,6 +345,19 @@ def aggregate(per_request: dict[str, dict]) -> dict:
     resources = [res for r in per_request.values() for res in r["resources"]]
     missed_rub = round(sum(r["materials"]["missed_rub"] for r in per_request.values()), 2)
     gold_rub = round(sum(r["materials"]["gold_rub"] for r in per_request.values()), 2)
+    money_keys = ("surplus_rub", "price_diff_rub", "plan_rub")
+    material_money = {k: round(sum(r["materials"].get(k, 0) for r in per_request.values()), 2) for k in money_keys}
+    # Материалы при верной работе: только заявки, где все работы угаданы точно.
+    ok = [r for r in per_request.values() if r.get("works_all_exact")]
+    ok_n = sum(r["materials"]["tp"] + r["materials"]["fn"] for r in ok)
+    ok_tp = sum(r["materials"]["tp"] for r in ok)
+    perception = {k: sum(r.get("perception", {}).get(k, 0) for r in per_request.values()) for k in ("n", "recognized")}
+    items = {k: sum(r.get("item_errors", {}).get(k, 0) for r in per_request.values())
+             for k in ("works_abs", "works_fact", "materials_abs", "materials_fact")}
+
+    def pct(abs_sum: float, fact: float) -> float | None:
+        """Ошибка в процентах от факта (None при нулевом факте)."""
+        return round(abs_sum / fact * 100, 1) if fact else None
 
     def money(plan_key: str, actual_key: str) -> dict:
         """WAPE, смещение и доля заявок в допусках для пары «план — факт»."""
@@ -341,6 +403,13 @@ def aggregate(per_request: dict[str, dict]) -> dict:
         "materials": {**_f1(material["tp"], material["fp"], material["fn"]),
                       "missed_rub": missed_rub, "gold_rub": gold_rub, "missed_share": _ratio(missed_rub, gold_rub)},
         "material_funnel": funnel("material_funnel", ("requested", "found", "in_plan")),
+        "materials_money": {"missed_rub": missed_rub, **material_money,
+                            "signed_error_rub": round(material_money["plan_rub"] - gold_rub, 2)},
+        "materials_when_works_ok": {"requests": len(ok), "n": ok_n, "tp": ok_tp, "recall": _ratio(ok_tp, ok_n)},
+        "perception": {**perception, "share": _ratio(perception["recognized"], perception["n"])},
+        "iwape": {"total_pct": pct(items["works_abs"] + items["materials_abs"], items["works_fact"] + items["materials_fact"]),
+                  "works_pct": pct(items["works_abs"], items["works_fact"]),
+                  "materials_pct": pct(items["materials_abs"], items["materials_fact"])},
         "resources": {"n": len(resources), "detected": sum(r["detected"] for r in resources)},
         "total": money("plan_total", "actual_total"),
         "works_cost": money("plan_works", "actual_works"),
@@ -366,6 +435,17 @@ def evaluate_run(run_dir: Path, gold_path: Path = GOLD_PATH) -> tuple[dict, dict
 
 
 _ROWS = (
+    ("IWAPE (по позициям), %", ("iwape", "total_pct")),
+    ("IWAPE работ, %", ("iwape", "works_pct")),
+    ("IWAPE материалов, %", ("iwape", "materials_pct")),
+    ("Восприятие: дефектов распознано", ("perception", "recognized")),
+    ("Восприятие: дефектов в эталоне", ("perception", "n")),
+    ("Материалы при верных работах: заявок", ("materials_when_works_ok", "requests")),
+    ("Материалы при верных работах: верно", ("materials_when_works_ok", "tp")),
+    ("Материалы при верных работах: у мастера", ("materials_when_works_ok", "n")),
+    ("Материалы: избыток, ₽", ("materials_money", "surplus_rub")),
+    ("Материалы: разница цены совпавших, ₽", ("materials_money", "price_diff_rub")),
+    ("Материалы: ошибка суммы со знаком, ₽", ("materials_money", "signed_error_rub")),
     ("Воронка работ: конкретных у мастера", ("work_funnel", "n")),
     ("Воронка работ: в кандидатах", ("work_funnel", "shown")),
     ("Воронка работ: выбрано из бывших в кандидатах", ("work_funnel", "chosen_when_shown")),

@@ -15,6 +15,7 @@ from rag.prices_db import Material
 from rag.retriever import HybridRetriever, MaterialRetriever
 from llm.estimator.compatibility import item_scale_conflict
 from llm.estimator.schemas import Observations, Selection, WorkChoice
+from llm.estimator.llm_client import LLMServiceClient
 
 # Универсальная расценка «Ремонтные работы» (чел.-ч): по указанию заказчика ставится, если для дефекта
 # в ПЗР нет подходящей работы.
@@ -37,7 +38,8 @@ def _candidate(rate: Rate, score: float) -> dict:
         "composition": rate.work_composition or "",
         "unit": rate.unit,
         # Цена строкой, чтобы Decimal не терял точность при сериализации в JSON.
-        "unit_price_rub": str(rate.unit_price),
+        # Если unit_price = None, возвращаем "0" вместо "None" (иначе Decimal() падает).
+        "unit_price_rub": str(rate.unit_price) if rate.unit_price is not None else "0",
         "section": rate.section_title,
         "norm_reference": rate.norm_reference,
         "source_sheet": rate.source_sheet,
@@ -97,6 +99,10 @@ def find_candidates(
     log: dict | None = None,
     description: str | None = None,
     extra_queries: list[str] | None = None,
+    use_pool_reranking: bool = False,
+    llm: LLMServiceClient | None = None,
+    use_hyde: bool = True,
+    use_synonyms: bool = True,
 ) -> list[dict]:
     """Подбирает расценки-кандидаты для каждого дефекта через RAG-модуль.
 
@@ -104,6 +110,8 @@ def find_candidates(
     reranker один раз оценивает пул относительно общего запроса (текст заявки + объект и проблема),
     остаются per_finding лучших. Ветки:
         finding_query — поисковые запросы модели из этапа 1 (search_queries);
+        hyde — HyDE-расширенные запросы (гипотетический ответ из ПЗР);
+        synonyms — запросы с синонимами операций;
         object_issue — связка «объект + проблема» из этапа 1;
         description — исходный текст заявки без шаблонных фраз (если передан description);
         dictionary — дополнительные запросы (если переданы extra_queries, например расширения словаря).
@@ -119,7 +127,11 @@ def find_candidates(
         log — словарь для трассировки (дополняется на месте): по finding_id — запросы с ветками,
             все найденные расценки до отбора (с ветками, местом и оценкой) и исключённые универсальные;
         description — исходный текст заявки для ветки description; None — ветка не используется;
-        extra_queries — запросы ветки dictionary; None — ветка не используется.
+        extra_queries — запросы ветки dictionary; None — ветка не используется;
+        use_pool_reranking — переранжировать ли полный пул через reranker (True) или нет (False);
+        llm — клиент LLM для генерации HyDE-запросов; None — ветка HyDE не используется;
+        use_hyde — использовать ли HyDE-расширение (требует llm);
+        use_synonyms — использовать ли расширение синонимами.
     Возвращает: список кандидатов-словарей (без повторов, с finding_ids).
     """
     shared = []
@@ -137,8 +149,32 @@ def find_candidates(
     for finding in observations.findings:
         best: dict[str, tuple[float, Rate]] = {}
         found_by: dict[str, list[dict]] = {}
+
+        # Базовые запросы
         queries = [*(("finding_query", q) for q in finding.search_queries),
                    ("object_issue", f"{finding.object_name} {finding.visible_issue}"), *shared]
+
+        # HyDE: генерируем гипотетические ответы из ПЗР
+        if use_hyde and llm is not None:
+            from llm.estimator.query_expansion import generate_hyde_query
+            for original_query in finding.search_queries:
+                try:
+                    hyde_query = generate_hyde_query(llm, original_query)
+                    if hyde_query and hyde_query.lower() != original_query.lower():
+                        queries.append(("hyde", hyde_query))
+                except Exception:
+                    # Если HyDE не сработал, пропускаем
+                    pass
+
+        # Синонимы: расширяем операции
+        if use_synonyms:
+            from llm.estimator.query_expansion import expand_with_synonyms
+            for original_query in finding.search_queries:
+                expanded = expand_with_synonyms(original_query)
+                # Пропускаем исходный запрос (он уже в finding_query)
+                for synonym_query in expanded[1:]:
+                    queries.append(("synonyms", synonym_query))
+
         for branch, query in queries:
             if pooled:
                 hits = retriever.search(query, top_k=max(per_finding, POOL_PER_QUERY), use_reranker=False).hits
@@ -151,7 +187,7 @@ def find_candidates(
                 found_by.setdefault(code, []).append({"branch": branch, "rank": rank, "score": round(score, 4)})
                 if code not in best or score > best[code][0]:
                     best[code] = (score, hit.item)
-        if pooled and best:
+        if pooled and best and use_pool_reranking:
             common = f"{finding.object_name}: {finding.visible_issue}"
             if raw_text:
                 common = f"{raw_text}. {common}"

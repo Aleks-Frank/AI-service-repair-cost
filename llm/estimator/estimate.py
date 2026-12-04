@@ -144,6 +144,8 @@ def make_estimate(
     """
     allowed = {item["work_id"]: item for item in candidates}
     known_findings = {finding.finding_id for finding in observations.findings}
+    # Словарь finding_id -> Finding для доступа к quantity
+    findings_dict = {finding.finding_id: finding for finding in observations.findings}
     warnings: list[str] = []
     main: list[dict] = []
     alternatives: list[dict] = []
@@ -166,6 +168,22 @@ def make_estimate(
             seen.add(key)
 
             quantity, note = checked_quantity(choice, item, description, image_count, inspection)
+
+            # Умножаем на finding.quantity (количество объектов из этапа 1)
+            finding = findings_dict.get(choice.finding_id)
+            if finding and finding.quantity > 1 and quantity is not None:
+                base_quantity = quantity
+                quantity = quantity * Decimal(finding.quantity)
+                # Добавляем пояснение
+                if note:
+                    note = f"{note.rstrip('.')}. Объём умножен на {finding.quantity} (кол-во объектов с фото)."
+                else:
+                    note = f"Объём умножен на {finding.quantity} (кол-во объектов: {finding.quantity_source})."
+                # Добавляем информацию о source и evidence
+                if finding.quantity_source != "unknown":
+                    if finding.quantity_evidence:
+                        note = f"{note.rstrip('.')}. Источник количества: {finding.quantity_evidence}."
+
             if quantity is not None and choice.quantity_source == "visible_count":
                 note = "Объём по видимому количеству на фото; фактическое выполнение не подтверждено."
             elif quantity is not None and choice.quantity_source == "estimate":

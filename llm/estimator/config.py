@@ -38,14 +38,55 @@ class EstimatorSettings(BaseSettings):
     # Этап 3: выбор товаров из прайсов — сколько кандидатов на потребность и лимит ответа.
     material_candidates: int = 5
     material_selection_max_tokens: int = 1500
+    # Какая модель отвечает: local — свой llm_service (Qwen3-VL); openai — облачная модель через
+    # OpenAI-совместимый API (OpenRouter, vLLM; см. llm/estimator/openai_client.py);
+    # opencode — бесплатные модели opencode Zen через CLI; anthropic — модели Claude.
+    llm_provider: str = "local"
+    openai_base_url: str = "https://opencode.ai/inference/openai/v1"
+    openai_model: str = ""
+    openai_api_key: str = ""
+    # Лимит ответа облачной модели: у рассуждающих моделей рассуждение входит в лимит.
+    openai_max_tokens: int = 16000
+    # opencode — бесплатные модели opencode Zen через CLI (см. llm/estimator/opencode_client.py).
+    opencode_model: str = ""
+    opencode_binary: str = "~/.opencode/bin/opencode"
+    # anthropic — модели Claude (см. llm/estimator/anthropic_client.py); ключ ANTHROPIC_API_KEY в .env.
+    anthropic_model: str = ""
+    anthropic_api_key: str = ""
+    anthropic_effort: str = ""  # low / medium / high; пусто — по умолчанию модели
+    anthropic_base_url: str = ""  # адрес посредника, совместимого с Anthropic API (пусто — напрямую)
 
 
 def build_llm_client(settings: EstimatorSettings) -> LLMServiceClient:
-    """Создаёт клиента модели — локального llm_service (Qwen3-VL).
+    """Создаёт клиента модели по настройке llm_provider.
 
     Принимает: settings — настройки конвейера.
-    Возвращает: LLMServiceClient.
+    Возвращает: LLMServiceClient (локальный llm_service), OpenAICompatClient, OpencodeClient или AnthropicClient (облачные).
+    Исключения: ValueError — неизвестный провайдер или не задана облачная модель.
     """
+    if settings.llm_provider == "openai":
+        if not settings.openai_model:
+            raise ValueError("LLM_PROVIDER=openai: задайте OPENAI_MODEL в .env")
+        from llm.estimator.openai_client import OpenAICompatClient
+
+        return OpenAICompatClient(settings.openai_base_url, settings.openai_model, settings.openai_api_key,
+                                  settings.llm_timeout_s, settings.openai_max_tokens)
+    if settings.llm_provider == "opencode":
+        if not settings.opencode_model:
+            raise ValueError("LLM_PROVIDER=opencode: задайте OPENCODE_MODEL в .env")
+        from llm.estimator.opencode_client import OpencodeClient
+
+        return OpencodeClient(settings.opencode_model, settings.opencode_binary, settings.llm_timeout_s)
+    if settings.llm_provider == "anthropic":
+        if not settings.anthropic_model:
+            raise ValueError("LLM_PROVIDER=anthropic: задайте ANTHROPIC_MODEL в .env")
+        from llm.estimator.anthropic_client import AnthropicClient
+
+        return AnthropicClient(settings.anthropic_model, settings.anthropic_api_key, settings.anthropic_effort,
+                               settings.llm_timeout_s, base_url=settings.anthropic_base_url)
+    if settings.llm_provider != "local":
+        raise ValueError(f"Неизвестный LLM_PROVIDER={settings.llm_provider!r}: "
+                         "допустимо local, openai, opencode или anthropic.")
     return LLMServiceClient(settings.llm_service_url, settings.llm_timeout_s)
 
 
