@@ -69,6 +69,7 @@ services:
     volumes:
       - requests_data:/service/backend/data
       - ./data/import:/service/import:ro
+      - ./data/PZR:/service/data/PZR:ro
     depends_on:
       db:
         condition: service_healthy

@@ -22,12 +22,19 @@ import re
 
 # Виды операций по корню слова-действия.
 ACTIONS = (
-    ("replacement", r"смен|замен"),
+    ("sealing", r"опломбир|опломбов|пломбир"),
+    ("venting", r"развоздуш"),
+    ("pumping", r"водоотлив|откач(?:ать|к)"),
+    ("reprogramming", r"перепрограммир"),
+    ("inspection", r"ревизи(?:я|и|ю|ей|й)$"),
+    ("startup", r"запуск|запуст"),
+    ("lubrication", r"смазк|смазать"),
+    ("replacement", r"смен|замен|поменя"),
     ("removal", r"демонтаж|сняти|снять|разборк"),
     ("installation", r"установ|монтаж|устройств|устро"),
-    ("cleaning", r"очист|прочист|промыв|почист"),
+    ("cleaning", r"очист|прочист|(?:гидропневмо)?промы[вт]|почист|чистк"),
     ("painting", r"окраск|покраск|окрас|покрас"),
-    ("repair", r"ремонт|восстанов|заделк|герметиз|закреплен|закреп|регулир|модерниз|почин|отремонт"),
+    ("repair", r"ремонт|восстанов|заделк|герметиз|закреплен|закреп|(?:от)?регулир|модерниз|почин|отремонт"),
 )
 # Несовместимые пары (операция дефекта, действие расценки).
 CONFLICTS = {
@@ -43,8 +50,9 @@ PART_WHOLE = (
     (r"прокладк|картридж|букс", r"кран|смесител"),
     (r"ручк|петл|доводчик|замк|замок|личинк", r"двер"),
     (r"крышк", r"люк"),
+    (r"терморегулятор|термоголовк", r"радиатор|конвектор"),
 )
-_OUTDOOR = re.compile(r"наружн|уличн|фасад|придомов", re.I)
+_OUTDOOR = re.compile(r"наружн|уличн|фасад|придомов|\bдворов", re.I)
 _INDOOR = re.compile(r"внутренн|в помещени|подвесн\w* потолк|в подъезд", re.I)
 _WORD = re.compile(r"[а-яё]+", re.I)
 
@@ -53,7 +61,7 @@ def action_of(text: str) -> str | None:
     """Вид операции по первому слову-действию текста.
 
     Принимает: text — наименование расценки или операция дефекта.
-    Возвращает: replacement / removal / installation / cleaning / painting / repair или None.
+    Возвращает: вид операции или None.
     """
     action, _ = _action_and_object(text)
     return action
@@ -69,7 +77,12 @@ def _action_and_object(text: str) -> tuple[str | None, str]:
     Возвращает: (вид операции или None, объект — слова в нижнем регистре через пробел или "").
     """
     # Знаки препинания и скобки обрывают именную группу («Смена светильников: с лампами …»).
-    tokens = re.findall(r"[а-яё]+|[,:;()/]", text.lower().replace("ё", "е"))
+    text = text.lower().replace("ё", "е")
+    # Составные действия распознаём до «установка», сохраняя порядок операций в тексте.
+    text = re.sub(r"\b(?:установ\w*|поставить|постановк\w*)\s+пломб[а-я]*\b", "опломбирование", text)
+    text = re.sub(r"\b(?:удалени\w*|удалить|спустить|спуск|страв\w*|выпустить|сбросить|сброс|снять|снятие)\s+воздух(?:а)?\b",
+                  "развоздушивание", text)
+    tokens = re.findall(r"[а-яё]+|[,:;()/]", text)
     for index, word in enumerate(tokens):
         for kind, pattern in ACTIONS:
             if re.match(pattern, word):
@@ -106,6 +119,17 @@ def _scale(text: str) -> tuple[set[int], set[int]]:
     return parts, wholes - parts
 
 
+def excluded_lamp_change(text: str, work_name: str) -> bool:
+    """Явное исключение смены лампы. «Лампа не горит» оставляет смену допустимой."""
+    action, obj = _action_and_object(work_name)
+    if action != "replacement" or not re.search(r"\bламп", obj):
+        return False
+    return bool(re.search(
+        r"\b(?:(?:дело|проблема|причина)\s+не\s+в\s+ламп\w*|не\s+в\s+ламп\w*\s+дело"
+        r"|(?:замена|смена)\s+ламп\w*\s+не\s+(?:нужна|требуется)"
+        r"|ламп\w*\s+(?:менять|заменять)\s+не\s+(?:нужно|надо|требуется))\b", text, re.I))
+
+
 def work_conflicts(operation: str, environment: str, work_name: str) -> list[str]:
     """Явные противоречия между операцией дефекта и расценкой.
 
@@ -118,14 +142,45 @@ def work_conflicts(operation: str, environment: str, work_name: str) -> list[str
     reasons: list[str] = []
     op_action = action_of(operation)
     work_action, obj = _action_and_object(work_name)
+    if re.search(r"\bнавесн\w*\s+зам(?:ок|к\w*)\b", operation, re.I) and re.search(
+            r"\b(?:врезн|накладн|почтов|пожарн)", work_name, re.I):
+        reasons.append("для навесного замка указан другой тип замка или место установки")
+    if op_action in {"sealing", "reprogramming", "venting"} and work_action in {
+        "installation", "replacement", "removal"
+    }:
+        reasons.append("вместо указанной операции предложены монтаж, смена или снятие изделия")
+    # У одинаково названной детали могут быть разные узлы. В ПЗР уточнение
+    # часто стоит после предлога и не входит в work_object («крышки на коробке»).
+    if "крышк" in operation.lower() and "крышк" in obj:
+        def cover_owner(text: str) -> set[str]:
+            return set(re.findall(r"\b(?:колод(?=ец|ц)|короб(?=к|ок))", text.lower()))
+
+        source, target = cover_owner(operation), cover_owner(work_name)
+        if source and target and source.isdisjoint(target):
+            reasons.append("крышка колодца и крышка коробки относятся к разным объектам")
     if op_action and work_action and (op_action, work_action) in CONFLICTS:
-        reasons.append(CONFLICTS[(op_action, work_action)])
+        # Исключение: если операция="ремонт", а работа="установка", но наименование содержит
+        # признаки ремонтных операций (герметизация, крепление, заделка), это не противоречие.
+        # Пример: "1-261 Установка люков сантехнических: с креплением саморезами" для "ремонт люка".
+        if (op_action, work_action) == ("repair", "installation"):
+            repair_signs = re.search(r"герметиз|креплен|заделк|регулир|восстанов", work_name.lower())
+            if repair_signs:
+                pass  # Не отклоняем: это ремонтная установка
+            else:
+                reasons.append(CONFLICTS[(op_action, work_action)])
+        else:
+            reasons.append(CONFLICTS[(op_action, work_action)])
     # Масштаб: объект работы — деталь, а операция про узел целиком (и наоборот).
     if obj:
-        op_parts, op_wholes = _scale(operation)
+        # «Смена светильника с лампами» относится к светильнику, «смена лампы в
+        # светильнике» — к лампе. Уточнения после предлога не меняют объект.
+        op_parts, op_wholes = _scale(work_object(operation) or operation)
         obj_parts, obj_wholes = _scale(obj)
         if obj_parts & op_wholes and not obj_parts & op_parts:
-            reasons.append(f"работа над деталью («{obj}»), а нужна операция над узлом целиком")
+            # Исключение: ремонт/покраска узла целиком включает работу над его деталями
+            # ("ремонт светильника" → "замена ламп", "покраска двери" → "замена ручки" и т.д.)
+            if op_action not in ("repair", "painting"):
+                reasons.append(f"работа над деталью («{obj}»), а нужна операция над узлом целиком")
         # Узел вместо детали — противоречие только для замены/установки/демонтажа («замена прокладки» ≠
         # «смена крана»). Регулировка или ремонт узла целиком включает его детали («регулировка петли» —
         # «Комплексная регулировка двери»), поэтому для них правило не применяется.

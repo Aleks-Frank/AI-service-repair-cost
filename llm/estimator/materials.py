@@ -23,8 +23,10 @@ from rag.offers import choose_offer, find_offers, purchase
 from rag.prices_db import Material
 from rag.retriever import MaterialRetriever
 from llm.estimator.candidates import UNIVERSAL_WORK_ID, find_material_candidates
+from llm.estimator.compatibility import action_of
 from llm.estimator.estimate import money
-from llm.estimator.llm_client import LLMServiceClient
+from llm.estimator.llm_client import LLMServiceClient, LLMServiceError
+from llm.estimator.product_needs import product_conflict
 from llm.estimator.prompts import MATERIAL_SELECTION_PROMPT
 from llm.estimator.schemas import MaterialSelection, Selection
 
@@ -46,7 +48,7 @@ def collect_needs(selection: Selection, works: list[dict]) -> list[dict]:
     for choice in [*selection.works, *selection.alternatives]:
         key = (choice.finding_id, choice.work_id)
         line = accepted.get(key)
-        if line is None or key in seen:
+        if line is None or key in seen or action_of(line["name"]) == "removal":
             continue
         seen.add(key)
         for material in choice.materials:
@@ -75,6 +77,8 @@ def _need_quantity(need: dict) -> Decimal | None:
     """
     if need["work_quantity"] is None:
         return None
+    if "planned_need_qty" in need:
+        return Decimal(need["planned_need_qty"])
     return Decimal(need["work_quantity"]) * Decimal(need["qty_per_work_unit"])
 
 
@@ -115,8 +119,7 @@ _PACKAGE_UNITS = {"кг": ("кг", Decimal(1)), "г": ("кг", Decimal("0.001"))
 def package_size(name: str) -> Decimal | None:
     """Сколько вещества в одной упаковке, по наименованию: «Смывка … 12 кг» -> 12, «Спрей … 400 мл» -> 0.4.
 
-    Килограммы и литры не различаются: для смесей, грунтовок и очистителей плотность близка
-    к единице, а точнее по прайсу всё равно не определить.
+    Совместимость единиц проверяется отдельно до выбора предложения.
 
     Принимает: name — наименование позиции прайса.
     Возвращает: размер упаковки в кг (л) или None, если фасовки в наименовании нет.
@@ -128,13 +131,24 @@ def package_size(name: str) -> Decimal | None:
     return Decimal(value.replace(",", ".")) * _PACKAGE_UNITS[unit.lower()][1]
 
 
-def _group_key(need: dict) -> tuple[str, str]:
+def _compatible_package(need, material):
+    unit = need["unit"]
+    if unit not in {"кг", "л"}:
+        return True
+    if material.base_unit in {"кг", "л"}:
+        return material.base_unit == unit
+    units = {_PACKAGE_UNITS[u.lower()][0] for _, u in _PACKAGE_RE.findall(material.name)}
+    return not units or units == {unit}
+
+
+def _group_key(need: dict) -> tuple:
     """Ключ группы: одинаковый материал для разных работ и дефектов покупается одной позицией.
 
     Принимает: need — потребность из collect_needs.
-    Возвращает: (запрос без регистра и лишних пробелов, единица).
+    Возвращает: запрос, единицу, тип основного изделия и обязательные характеристики.
     """
-    return " ".join(need["query"].lower().split()), need["unit"]
+    return (" ".join(need["query"].lower().split()), need["unit"], need.get("product"), need.get("linear_lamp"),
+            tuple(sorted(need.get("required_specs", {}).items())))
 
 
 def _consumable_purchase(material: Material, need_qty: Decimal | None) -> tuple[Decimal, str | None]:
@@ -217,7 +231,7 @@ def price_materials(
         return [], [], trace
 
     # --- 1. Группы одинаковых потребностей; поиск кандидатов — один раз на группу. ---
-    groups: dict[tuple[str, str], list[dict]] = {}
+    groups: dict[tuple, list[dict]] = {}
     for need in needs:
         groups.setdefault(_group_key(need), []).append(need)
     heads = [members[0] for members in groups.values()]
@@ -235,6 +249,8 @@ def price_materials(
 
         def validate(value: MaterialSelection) -> None:
             """Артикулы должны быть среди кандидатов своей потребности."""
+            if len(value.choices) != len(allowed) or {c.need_id for c in value.choices} != set(allowed):
+                raise ValueError("Нужно ровно одно решение для каждой потребности с кандидатами.")
             for choice in value.choices:
                 if choice.need_id not in allowed:
                     raise ValueError(f"Неизвестная потребность {choice.need_id}.")
@@ -256,19 +272,31 @@ def price_materials(
                 for head in with_candidates
             ],
         }
-        selection, raw = llm.ask_json(MATERIAL_SELECTION_PROMPT, payload, images, MaterialSelection,
-                                      validate, max_new_tokens=max_new_tokens)
-        trace.update(raw_material_selection=raw, material_selection=selection.model_dump())
-        choices = {choice.need_id: (choice.articles, choice.reason) for choice in selection.choices}
+        try:
+            selection, raw = llm.ask_json(MATERIAL_SELECTION_PROMPT, payload, images, MaterialSelection,
+                                          validate, max_new_tokens=max_new_tokens)
+        except LLMServiceError as error:
+            # Сбой формата на последнем этапе не отменяет проверенные работы и потребности.
+            # Недоступность сервиса остаётся ошибкой запуска.
+            if not getattr(error, "attempts", None) or not isinstance(error.__cause__, (ValueError, TypeError)):
+                raise
+            trace.update(raw_material_selection=error.attempts, material_selection_error=type(error.__cause__).__name__)
+            for head in with_candidates:
+                choices[head["need_id"]] = ([], "ошибка формата ответа при выборе товара, требуется проверка")
+        else:
+            trace.update(raw_material_selection=raw, material_selection=selection.model_dump())
+            choices = {choice.need_id: (choice.articles, choice.reason) for choice in selection.choices}
 
     # --- 3. Слияние групп с общими подходящими товарами. ---
     # Модель называет один материал по-разному («очиститель граффити» и «состав для удаления
     # граффити»). Если у двух групп с одной единицей есть общий подходящий товар — это один
     # материал: группы сливаются, выбор идёт среди общих товаров.
-    merged: list[tuple[list[dict], set[str], str]] = []
+    merged = []
     for members in groups.values():
         head = members[0]
         articles, reason = choices.get(head["need_id"], ([], ""))
+        # Артикулы разных поставщиков могут совпадать у совершенно разных изделий.
+        articles = {c["material_id"] for c in candidates[head["need_id"]] if c["article"] in articles}
         target = next((group for group in merged
                        if articles and group[1] & set(articles) and group[0][0]["unit"] == head["unit"]), None)
         if target is None:
@@ -281,7 +309,6 @@ def price_materials(
     lines: list[dict] = []
     not_found: list[dict] = []
     offers_trace: dict[str, list[dict]] = {}
-    material_candidates = {c["article"]: c for head in heads for c in candidates[head["need_id"]]}
     for members, articles, reason in merged:
         head = members[0]
         work_ids = ", ".join(dict.fromkeys(m["work_id"] for m in members))
@@ -289,30 +316,40 @@ def price_materials(
             reason = "в прайсах не найдено похожих товаров"
         elif not articles:
             reason = reason or "модель не выбрала подходящий товар среди кандидатов"
-        if not articles:
-            not_found.append({"need_id": head["need_id"], "work_id": work_ids, "query": head["query"],
-                              "unit": head["unit"], "reason": reason})
-            continue
-
         # Суммарная потребность группы; если у части работ объём неизвестен — считаем по известным.
         quantities = [_need_quantity(m) for m in members]
         known = [q for q in quantities if q is not None]
         need_qty = sum(known, Decimal(0)) if known else None
+        missing = {"need_id": head["need_id"], "work_id": work_ids, "query": head["query"],
+                   "unit": head["unit"], "need_qty": _number(need_qty)}
+        if not articles:
+            not_found.append({**missing, "reason": reason})
+            continue
 
         # Вариант с наименьшей суммой покупки: сначала среди тех, что есть в наличии.
         options = []
-        for article in sorted(articles):
-            material = retriever.session.get(Material, material_candidates[article]["material_id"])
+        for material_id in sorted(articles):
+            material = retriever.session.get(Material, material_id)
+            if not _compatible_package(head, material):
+                continue
             buy, buy_warnings = _buy(material, head, need_qty)
             cost = buy * material.price if buy is not None else material.price
             options.append((not _in_stock(material, buy), cost, material.price, material, buy_warnings))
+        if not options:
+            not_found.append({**missing, "reason": "единица фасовки не совпадает с потребностью"})
+            continue
         _, _, _, reference, buy_warnings = min(options, key=lambda option: option[:3])
 
         # Тот же товар (та же фасовка) у других поставщиков — самый дешёвый в наличии.
         offers = find_offers(retriever, reference)
         if not offers:
-            not_found.append({"need_id": head["need_id"], "work_id": work_ids, "query": head["query"],
-                              "unit": head["unit"], "reason": "поставщик товара отключён"})
+            not_found.append({**missing, "reason": "поставщик товара отключён"})
+            continue
+        # Повторно проверяем характеристики у других поставщиков до сравнения цен.
+        offers = [o for o in offers if _compatible_package(head, o.material) and all(not product_conflict(m, o.material.name, o.material.base_unit)
+                                           for m in members if m.get("product"))]
+        if not offers:
+            not_found.append({**missing, "reason": "поставщики не подтвердили характеристики изделия"})
             continue
         buy, buy_warnings = _buy(reference, head, need_qty)
         best, warnings = choose_offer(offers, buy if head["consumable"] or head["unit"] in ("кг", "л") else need_qty)

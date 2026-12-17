@@ -2,15 +2,45 @@
 
 import base64
 import json
+import logging
 from collections.abc import Callable
+from contextvars import ContextVar
+from functools import wraps
 from typing import TypeVar
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from llm.estimator.schemas import parse_json_object
+from llm.estimator.schemas import IncompleteJSON, Observations, parse_json_object
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
+_usage: ContextVar[list | None] = ContextVar("estimate_token_counts", default=None)
+
+
+def track_tokens(func):
+    """Счётчики локального сервиса в пределах одной заявки, включая повторные ответы."""
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        calls = []
+        token = _usage.set(calls)
+        trace = None
+        try:
+            result, trace = func(*args, **kwargs)
+            return result, trace
+        except Exception as error:
+            trace = getattr(error, "trace", None)
+            raise
+        finally:
+            _usage.reset(token)
+            if calls:
+                complete = all(c["input_tokens"] is not None and c["output_tokens"] is not None for c in calls)
+                totals = {k: sum(c[k] for c in calls) if complete else None
+                          for k in ("input_tokens", "output_tokens")}
+                if isinstance(trace, dict):
+                    trace["llm_usage"] = {**totals, "complete": complete, "calls": calls}
+                logging.getLogger(__name__).info("LLM calls=%d input_tokens=%s output_tokens=%s",
+                                                  len(calls), totals["input_tokens"], totals["output_tokens"])
+    return wrapped
 
 
 class LLMServiceError(RuntimeError):
@@ -73,7 +103,17 @@ class LLMServiceClient:
             raise InputTooLong(response.json().get("detail", "Вход слишком длинный"))
         if response.is_error:
             raise LLMServiceError(f"LLM-сервис ответил {response.status_code}: {response.text[:500]}")
-        return response.json()["text"]
+        data = response.json()
+        calls = _usage.get()
+        if calls is not None:
+            calls.append({
+                "stage": schema.get("title", "json") if schema else "hyde",
+                "images": len(images),
+                "model": data.get("model"),
+                **{k: data[k] if type(data.get(k)) is int and data[k] >= 0 else None
+                   for k in ("input_tokens", "output_tokens")},
+            })
+        return data["text"]
 
     def ask_json(
         self,
@@ -120,10 +160,16 @@ class LLMServiceClient:
                     failure.attempts = attempts
                     raise failure from error
                 # Повтор с теми же данными + описание ошибки: модель исправляет формат.
+                unknown = ('При неизвестном количестве используй quantity=1, quantity_source="unknown".'
+                           if schema is Observations else "При неизвестном количестве используй null.")
+                if schema is Observations and isinstance(error, IncompleteJSON):
+                    unknown += (" Верни компактный JSON без рассуждений. Сохрани все дефекты, числа и единицы. "
+                                "Для каждого дефекта достаточно одного запроса в search_queries. "
+                                "Заверши все массивы и объект.")
                 prompt = (
                     f"ДАННЫЕ ЗАЯВКИ:\n{body}\nJSON_SCHEMA:\n{schema_text}\n"
                     f"Предыдущий ответ нарушил схему. Ошибка: {str(error)[:700]}. "
                     "Сформируй заново полный JSON без дополнительных полей. "
-                    "При неизвестном количестве используй null."
+                    f"{unknown}"
                 )
         raise AssertionError("недостижимо")  # цикл всегда завершается return или raise

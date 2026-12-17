@@ -5,11 +5,12 @@
 Так «фантазии» модели отсекаются до того, как попадут в смету.
 """
 
+import hashlib
 import json
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class StrictModel(BaseModel):
@@ -44,6 +45,28 @@ class Finding(StrictModel):
     environment: Literal["indoor", "outdoor", "unknown"] = "unknown"
     # Что уточнить при осмотре (тип изделия, количество, высота и способ доступа…).
     questions: list[str] = Field(default_factory=list, max_length=4)
+    # --- Количество объектов (для описания дефекта). ---
+    # Количество однотипных объектов, требующих одной операции (4 светильника, 3 розетки, 5 плиток).
+    quantity: int = Field(default=1, ge=1, le=100)
+    # Источник: photo_count (посчитаны на фото), description (указано в тексте заявки),
+    # inspection (из комментария мастера), inferred (косвенно выведено), unknown (неизвестно, принято 1).
+    quantity_source: Literal["photo_count", "description", "inspection", "inferred", "unknown"] = "unknown"
+    # Откуда взято число: цитата из текста ИЛИ описание с фото ("Видно 4 светильника на фото 1, 2").
+    quantity_evidence: str = Field(default="", max_length=300)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_observation_fields(cls, data: object) -> object:
+        """Приводит служебный ID и неуказанное количество к формату наблюдения."""
+        if not isinstance(data, dict):
+            return data
+        key = data.get("finding_id")
+        if isinstance(key, str) and len(key) > 30:
+            # ID создаётся здесь впервые. Одинаковые ID остаются одинаковыми для unique_findings.
+            data = {**data, "finding_id": "f_" + hashlib.sha256(key.encode()).hexdigest()[:16]}
+        if "quantity" in data and data["quantity"] is None:
+            data = {**data, "quantity": 1, "quantity_source": "unknown", "quantity_evidence": ""}
+        return data
 
 
 class Observations(StrictModel):
@@ -120,6 +143,7 @@ class WorkChoice(StrictModel):
     # Код расценки из справочника (например, «2-236»). Должен быть среди кандидатов.
     work_id: str = Field(min_length=1, max_length=30)
     reason: str = Field(min_length=1, max_length=800)
+    # Общий объём этой работы по дефекту.
     quantity: float | None = Field(default=None, gt=0, le=1_000_000, allow_inf_nan=False)
     quantity_unit: str = Field(default="", max_length=40)
     # Откуда объём: из описания (нужна цитата), подсчёт предметов на фото или неизвестен.
@@ -147,6 +171,20 @@ class Selection(StrictModel):
     unmatched_works: list[str] = Field(max_length=8)
     assumptions: list[str] = Field(max_length=10)
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_partial_alternatives(cls, data: object) -> object:
+        # Сохраняем основной выбор. Частичное совпадение в альтернативе
+        # отклоняем той же проверкой, что и no. Исходный ответ остаётся в trace.
+        if not isinstance(data, dict) or not data.get("works") or not isinstance(data.get("alternatives"), list):
+            return data
+        axes = {"object_match", "operation_match", "scale_match", "environment_match"}
+        alternatives = [
+            {k: "no" if k in axes and v == "partial" else v for k, v in alt.items()}
+            if isinstance(alt, dict) else alt for alt in data["alternatives"]
+        ]
+        return {**data, "alternatives": alternatives}
+
 
 # --- Этап 3: какой именно товар взять для каждой потребности ----------------------------
 
@@ -160,17 +198,30 @@ class MaterialChoice(StrictModel):
     articles: list[str] = Field(default_factory=list, max_length=10)
     reason: str = Field(default="", max_length=300)
 
+    @field_validator("reason", mode="before")
+    @classmethod
+    def shorten_comment(cls, value: object) -> object:
+        # Ограничиваем только пояснение. Полный текст остаётся в raw_material_selection.
+        if isinstance(value, str) and len(value) > 300:
+            return value[:299] + "…"
+        return value
+
 
 class DefectMaterials(StrictModel):
     """Материалы для устранения дефекта, у которого работа не определена («Ремонтные работы»)."""
 
     materials: list[MaterialNeed] = Field(default_factory=list, max_length=4)
+    reason: str = Field(default="", max_length=200)  # Почему именно эти материалы или почему пусто
 
 
 class MaterialSelection(StrictModel):
     """Выбор товаров для всех потребностей сметы."""
 
     choices: list[MaterialChoice] = Field(max_length=40)
+
+
+class IncompleteJSON(ValueError):
+    """В ответе нет целого объекта JSON."""
 
 
 def parse_json_object(text: str) -> dict:
@@ -202,4 +253,4 @@ def parse_json_object(text: str) -> dict:
                 return value
         except json.JSONDecodeError:
             pass
-    raise ValueError("Модель не вернула полный JSON-объект.")
+    raise IncompleteJSON("Модель не вернула полный JSON-объект.")

@@ -20,11 +20,12 @@ import re
 from decimal import ROUND_HALF_UP, Decimal
 
 from rag.normalizers import normalize_unit
-from llm.estimator.compatibility import number_counts_object
+from llm.estimator.compatibility import action_of, number_counts_object
+from llm.estimator.quantities import explicit_count, mentions_count, work_product
 from llm.estimator.schemas import Observations, Selection, WorkChoice
 
 # Единицы, которые разрешено «считать по фото» — отдельные различимые предметы.
-COUNTABLE_UNITS = {"шт", "лампа", "прибор", "счетчик", "узел"}
+COUNTABLE_UNITS = {"шт", "лампа", "прибор", "счетчик", "узел", "стояк"}
 # Верхняя граница объёма, оценённого моделью (в единицах позиции): большие объёмы по фото
 # без масштаба не оцениваются — их должен задать сметчик.
 ESTIMATE_LIMIT = Decimal(50)
@@ -56,8 +57,28 @@ QUANTITY_STATUS = {"inspection": "confirmed", "description": "confirmed", "visib
                    "estimate": "estimate"}
 
 
+def measure_in_quote(quote: str, quantity: Decimal, unit: str) -> bool:
+    """Запись номера этажа и сечения провода не подтверждает погонные или квадратные метры."""
+    units = {
+        "м": r"(?:пог\.?\s*)?(?:м|метр(?:а|ов)?)",
+        "м2": r"(?:м\s*[²2]|кв\.?\s*м|квадратн\w* метр\w*)",
+        "м3": r"(?:м\s*[³3]|куб\.?\s*м|кубическ\w* метр\w*)",
+    }
+    if unit not in units:
+        return False
+    pattern = rf"(?<![\w.,№-])(\d+(?:[.,]\d+)?)\s*{units[unit]}(?!\w)"
+    for m in re.finditer(pattern, quote, re.I):
+        if unit == "м" and re.match(r"\s*[²³23]\b", quote[m.end():]):
+            continue
+        if re.search(r"(?:\d\s*[-–—]\s*|высот\w*\s+)$", quote[:m.start()], re.I):
+            continue
+        if Decimal(m[1].replace(",", ".")) == quantity:
+            return True
+    return False
+
+
 def checked_quantity(choice: WorkChoice, item: dict, description: str, image_count: int,
-                     inspection: str = "") -> tuple[Decimal | None, str | None]:
+                     inspection: str = "", *, single: bool = True) -> tuple[Decimal | None, str | None]:
     """Проверяет объём, предложенный моделью; неподтверждённый объём не принимается.
 
     Принимает:
@@ -68,6 +89,27 @@ def checked_quantity(choice: WorkChoice, item: dict, description: str, image_cou
         inspection — текст осмотра мастера ("" — осмотра нет).
     Возвращает: кортеж (объём или None, пояснение, почему объём не принят, или None).
     """
+    # Не переносим общий объём на каждый из нескольких дефектов. Сумма из текста
+    # относится к изделию, а не к каждой фотографии или к числу опор.
+    kind = work_product(item["name"], inspection or description)
+    if (single and kind and item["unit"] in COUNTABLE_UNITS
+            and (action_of(item["name"]) in {"replacement", "removal", "installation", "venting", "reprogramming"}
+                 or (kind == "filter" and action_of(item["name"]) == "cleaning")
+                 or kind == "closer" or item["unit"] == "лампа" or action_of(item["name"]) == "sealing")):
+        for source, text in (("inspection", inspection), ("description", description)):
+            count = explicit_count(text, kind, inspection=source == "inspection")
+            if count:
+                choice.quantity_source = source
+                choice.quantity_evidence = count.evidence
+                choice.image_numbers = []
+                return Decimal(count.value), None
+            if mentions_count(text, kind):
+                # Цитата «10 ламп» из «из 10 ламп перегорели две» не подтверждает замену десяти.
+                if choice.quantity_source == "visible_count":
+                    break
+                return None, "Количество изделий в тексте неоднозначно, уточните объём."
+            if source == "inspection" and choice.quantity_source == "inspection":
+                break
     if choice.quantity is None or choice.quantity_source == "unknown":
         return None, "Объём не определён по исходным данным."
     quantity = Decimal(str(choice.quantity))
@@ -82,8 +124,13 @@ def checked_quantity(choice: WorkChoice, item: dict, description: str, image_cou
         source_text = inspection if choice.quantity_source == "inspection" else description
         quote = choice.quantity_evidence.strip().strip(" .,;:!?\"'«»")
         numbers = [Decimal(s.replace(",", ".")) for s in re.findall(r"(?<!\w)\d+(?:[.,]\d+)?", quote)]
-        if (not quote or normalized_text(quote) not in normalized_text(source_text) or quantity not in numbers
-                or not number_counts_object(quote, float(quantity), item["name"])):
+        if item["unit"] in {"м", "м2", "м3"}:
+            if (not quote or normalized_text(quote) not in normalized_text(source_text)
+                    or not measure_in_quote(quote, quantity, item["unit"])
+                    or not measure_in_quote(source_text, quantity, item["unit"])):
+                return None, "В источнике не подтверждён размер в единицах работы, требуется замер."
+        elif (not quote or normalized_text(quote) not in normalized_text(source_text) or quantity not in numbers
+                or not number_counts_object(quote, float(quantity), "Смена стояков" if kind == "riser" else item["name"])):
             # Цитаты с числом объекта нет — модель на деле оценила объём: проверяем его как оценку.
             choice.quantity_source = "estimate"
     if choice.quantity_source == "estimate" and item["unit"] in COUNTABLE_UNITS:
@@ -144,6 +191,9 @@ def make_estimate(
     """
     allowed = {item["work_id"]: item for item in candidates}
     known_findings = {finding.finding_id for finding in observations.findings}
+    # При разных изделиях в одной заявке число можно отнести к единственному дефекту
+    # с такой операцией. Для двух дефектов одного вида общий объём не размножаем.
+    kinds = {f.finding_id: work_product(f.operation) for f in observations.findings}
     warnings: list[str] = []
     main: list[dict] = []
     alternatives: list[dict] = []
@@ -165,15 +215,24 @@ def make_estimate(
                 continue
             seen.add(key)
 
-            quantity, note = checked_quantity(choice, item, description, image_count, inspection)
+            kind = kinds[choice.finding_id]
+            unique_object = (kind and kind == work_product(item["name"], inspection or description)
+                             and all(kinds.values()) and list(kinds.values()).count(kind) == 1)
+            quantity, note = checked_quantity(choice, item, description, image_count, inspection,
+                                              single=len(known_findings) == 1 or bool(unique_object))
+            minimum = False
+
+            # WorkChoice уже содержит общий объём работы по дефекту.
             if quantity is not None and choice.quantity_source == "visible_count":
                 note = "Объём по видимому количеству на фото; фактическое выполнение не подтверждено."
             elif quantity is not None and choice.quantity_source == "estimate":
                 note = f"Объём оценён по фото и описанию ({choice.quantity_evidence.strip()}) — проверьте."
-            elif choice.quantity is None or choice.quantity_source == "unknown":
+            elif quantity is None and (choice.quantity is None or choice.quantity_source == "unknown"):
                 # Модель объём не указала — подставляем минимум (отклонённый проверкой объём не заменяем).
                 quantity = MIN_QUANTITY
+                minimum = True
                 choice.quantity_source = "estimate"
+                choice.quantity_evidence = ""
                 note = f"Объём не указан — подставлен минимум {MIN_QUANTITY} {item['unit']}, проверьте."
             if item["data_issues"]:
                 warnings.append(f"{item['work_id']}: замечания к данным справочника — {'; '.join(item['data_issues'])}")
@@ -183,6 +242,7 @@ def make_estimate(
                 "finding_id": choice.finding_id,
                 "reason": choice.reason,
                 "quantity": str(quantity) if quantity is not None else None,
+                "minimum_applied": minimum,
                 "quantity_source": choice.quantity_source if quantity is not None else "unknown",
                 # confirmed (осмотр/описание), counted (фото), estimate (оценка или минимум) или
                 # needs_confirmation (объём не принят проверкой).
@@ -223,6 +283,27 @@ def make_estimate(
         else:
             filtered.append(line)
     main = filtered
+
+    # Два дефекта могут ссылаться на одно общее число. Не размножаем его
+    # по строкам и далее по материалам. У демонтажа и установки разные действия.
+    groups = {}
+    for line in main:
+        if line["quantity_status"] != "confirmed" or line["unit"] not in COUNTABLE_UNITS:
+            continue
+        kind = work_product(line["name"], inspection or description)
+        if kind:
+            groups.setdefault((kind, action_of(line["name"]), line["quantity_source"]), []).append(line)
+    for (kind, _, source), lines in groups.items():
+        if len(lines) < 2:
+            continue
+        text = inspection if source == "inspection" else description
+        total = explicit_count(text, kind, inspection=source == "inspection")
+        if total and sum(Decimal(line["quantity"]) for line in lines) > total.value:
+            message = f"Уточните распределение общего количества «{total.evidence}» между работами."
+            warnings.append(message)
+            for line in lines:
+                line.update(quantity=None, quantity_status="needs_confirmation", quantity_source="unknown",
+                            amount_rub=None, note=message)
 
     # Неполная замена: для дефекта выбран только демонтаж, без установки и без «смены».
     # Маленькая модель так ошибается часто (снимает старое, но «забывает» поставить новое).
@@ -325,13 +406,18 @@ def estimate_csv(result: dict) -> str:
         text = "" if value is None else str(value)
         return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
 
-    for label, lines in (("Основной", result["works"]), ("Альтернатива", result["alternatives"])):
+    main_label = "Предварительно, не начислять" if result.get("draft_basis") else "Основной"
+    for label, lines in ((main_label, result["works"]), ("Альтернатива", result["alternatives"])):
         for line in lines:
             writer.writerow([safe(v) for v in (label, line["work_id"], line["name"], line["unit"], line["quantity"],
                                                line["unit_price_rub"], line["amount_rub"], line["reason"], line["note"],
                                                line["source_sheet"], line["source_row"])])
     writer.writerow([])
-    writer.writerow(["По рассчитанным основным позициям, руб.", result["subtotal_priced_lines_rub"] or "Не рассчитано"])
+    label = "Предварительно, руб." if result.get("draft_basis") else "По рассчитанным основным позициям, руб."
+    writer.writerow([label, result["subtotal_priced_lines_rub"] or "Не рассчитано"])
+    for option in result.get("review_options", []):
+        writer.writerow([safe(v) for v in ("Для проверки, вне итога", option["work_id"], option["name"],
+                                           option["unit"], "", option["unit_price_rub"], "", option["question"])])
     writer.writerow(["Полный расчёт выбранных работ", "Да" if result["calculation_complete_for_selected_works"] else "Нет"])
     if result["materials"] or result["materials_not_found"]:
         writer.writerow([])
@@ -345,7 +431,7 @@ def estimate_csv(result: dict) -> str:
             writer.writerow([safe(v) for v in ("Не подобран", item["work_id"], item["query"], "", "", "", item["unit"],
                                                "", "", "", "", "", item["reason"])])
         writer.writerow(["Материалы итого, руб.", result["materials_total_rub"] or "Не рассчитано"])
-        writer.writerow(["Всего (работы + материалы), руб.", result["total_rub"] or "Не рассчитано"])
+
     # Техника — необязательный блок (в старых сметах его нет); стоимость — только по тарифу владельца.
     if result.get("equipment_requirements"):
         writer.writerow([])
@@ -354,7 +440,15 @@ def estimate_csv(result: dict) -> str:
             writer.writerow([safe(v) for v in ("", item["work_id"], f"{item['name']} — {item['technical_name']}",
                                                item["purpose"], item["evidence"],
                                                "в расценке" if item["pricing_status"] == "included_in_rate"
+                                               else "общий выезд" if item["pricing_status"] == "shared_order"
                                                else (f"{item['amount_rub']} руб. ({item['quantity']} {item['unit']})"
                                                      if item.get("amount_rub") else "не рассчитана"),
                                                "да" if item["needs_human_confirmation"] else "нет")])
+    for fid, detail in result.get("finding_details", {}).items():
+        if detail.get("access"):
+            writer.writerow(["Проверить доступ", safe(fid), detail["access"]["question"]])
+    if result.get("materials") or result.get("materials_not_found") or result.get("equipment_requirements"):
+        writer.writerow(["Итого с учтённой техникой, руб.", result.get("total_rub") or "Не рассчитано"])
+        if result.get("resources_review_total_rub") and Decimal(result["resources_review_total_rub"]):
+            writer.writerow(["С учётом предварительных сумм, руб.", result["total_with_review_rub"]])
     return "﻿" + output.getvalue()

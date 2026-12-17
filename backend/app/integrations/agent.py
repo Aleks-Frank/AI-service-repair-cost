@@ -97,12 +97,22 @@ class Agent(Protocol):
 class EstimatorAgent:
     def __init__(self, settings: Settings) -> None:
         from llm.estimator.config import EstimatorSettings
+        from llm.estimator.material_history import MaterialHistory
         from rag.config import Settings as RAGSettings
+        from rag.history import HistoryIndex
         from sqlalchemy import URL, create_engine
         from sqlalchemy.orm import sessionmaker
 
         self.estimator = EstimatorSettings(_env_file=settings.ai_env_file)
         self.rag = RAGSettings(_env_file=settings.ai_env_file)
+        self.history = None
+        self.material_history = None
+        if settings.ai_history_file:
+            if not settings.ai_history_file.with_name("manifest.json").is_file():
+                raise ValueError("Missing history manifest")
+            self.history = HistoryIndex.load(settings.ai_history_file)
+        if settings.ai_material_history_file:
+            self.material_history = MaterialHistory.load(settings.ai_material_history_file)
         self.engine = create_engine(
             URL.create(
                 "postgresql+psycopg",
@@ -131,8 +141,10 @@ class EstimatorAgent:
         self.prices_sessions = sessionmaker(bind=self.prices_engine, expire_on_commit=False)
 
     def __call__(self, data: AgentInput) -> dict:
+        from llm.estimator.cli import analyze_with_settings
+        from llm.estimator.draft import DraftUnavailable
         from llm.estimator.llm_client import InputTooLong, LLMServiceClient, LLMServiceError
-        from llm.estimator.pipeline import analyze_case, prepare_image
+        from llm.estimator.pipeline import prepare_image
         from rag.ml_client import MLServiceError, build_ml_client
         from rag.retriever import HybridRetriever, MaterialRetriever
         from sqlalchemy.exc import SQLAlchemyError
@@ -151,19 +163,26 @@ class EstimatorAgent:
                 stack.callback(ml.close)
                 session = stack.enter_context(self.sessions())
                 prices_session = stack.enter_context(self.prices_sessions())
-                result, _ = analyze_case(
+                result, _ = analyze_with_settings(
                     images,
                     data.description_with_context(),
                     llm,
                     HybridRetriever(session, ml, self.rag),
-                    self.estimator.candidates_per_finding,
-                    self.estimator.observation_max_tokens,
-                    self.estimator.selection_max_tokens,
-                    material_retriever=MaterialRetriever(prices_session, ml, self.rag),
-                    material_candidates=self.estimator.material_candidates,
-                    material_selection_max_tokens=self.estimator.material_selection_max_tokens,
+                    MaterialRetriever(prices_session, ml, self.rag),
+                    self.estimator,
+                    history=self.history,
+                    history_slots=(
+                        max(0, min(2, self.estimator.candidates_per_finding - 1))
+                        if self.history is not None
+                        else 0
+                    ),
+                    material_history=self.material_history,
                 )
                 return result
+        except DraftUnavailable:
+            raise ServiceError(
+                503, "draft_unavailable", "No applicable rate in the price book"
+            ) from None
         except InputTooLong:
             raise ServiceError(422, "agent_input_too_long", "Model input is too long") from None
         except LLMServiceError:
