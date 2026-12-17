@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass, field
 
 from sqlalchemy import select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from rag.config import Settings
 from rag.db import Rate
@@ -326,6 +326,18 @@ class HybridRetriever(_HybridSearch):
 
     _model = Rate
     _sql = _RATES_SQL
+
+    def priced_rates(self, codes: list[str]) -> dict[str, Rate]:
+        """Актуальные позиции для проверки кодов, полученных из истории."""
+        query = select(Rate).where(Rate.code.in_(codes), Rate.unit_price > 0).options(
+            defer(Rate.embedding), defer(Rate.tsv)
+        )
+        return {rate.code: rate for rate in self.session.scalars(query)}
+
+    def work_catalog(self) -> list[Rate]:
+        """Для проверки перед 1-282 читаем ПЗР без тяжёлых поисковых полей."""
+        query = select(Rate).options(defer(Rate.embedding), defer(Rate.tsv), defer(Rate.search_text))
+        return list(self.session.scalars(query.order_by(Rate.code)))
 
     def search(
         self,

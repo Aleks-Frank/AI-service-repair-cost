@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     ai_poll_seconds: float = Field(default=0.5, gt=0, le=30)
     ai_queue_limit: int = Field(default=100, ge=1, le=10000)
     ai_env_file: Path = PROJECT_ROOT.parent / ".env"
+    ai_history_file: Path | None = None
+    ai_material_history_file: Path | None = None
     bitrix_input_path: str = "data.FIELDS"
 
     api_key: SecretStr = SecretStr("")

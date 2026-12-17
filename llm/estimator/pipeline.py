@@ -27,24 +27,101 @@ from decimal import Decimal
 
 from PIL import Image, ImageOps
 
+from rag.history import Suggestion
+from rag.ml_client import MLServiceError
+from rag.repair_context import HeatEvidence, local_heat_loss
 from rag.retriever import HybridRetriever, MaterialRetriever
 from llm.estimator.candidates import (
-    FALLBACK_STATUSES, UNIVERSAL_WORK_ID, add_universal_works, find_candidates,
+    FALLBACK_STATUSES, UNIVERSAL_WORK_ID, _candidate, add_universal_works, catalog_matches, find_candidates,
+    finding_score,
 )
-from llm.estimator.compatibility import explicit_action, material_conflict, model_mismatches, work_conflicts
-from llm.estimator.equipment import _HEIGHT, _OUTDOOR, equipment_requirements, price_equipment
+from llm.estimator.compatibility import (
+    action_of, excluded_lamp_change, explicit_action, material_conflict, model_mismatches, work_conflicts,
+)
+from llm.estimator.equipment import _OUTDOOR, access_review, equipment_requirements, price_equipment
+from llm.estimator.draft import DraftUnavailable, complete_draft, interrupted_case
 from llm.estimator.estimate import attach_materials, make_estimate
-from llm.estimator.llm_client import InputTooLong, LLMServiceClient, LLMServiceError
+from llm.estimator.llm_client import InputTooLong, LLMServiceClient, LLMServiceError, track_tokens
 from llm.estimator.materials import collect_needs, price_materials
 from llm.estimator.lamp_defaults import apply_linear_lamp_default
 from llm.estimator.material_checklist import add_checklist_needs
+from llm.estimator.material_composition import add_composition_needs
+from llm.estimator.material_history import MaterialHistory
+from llm.estimator.plan_history import estimate_volumes
+from llm.estimator.repair_scope import check_low_cost
+from llm.estimator.work_bundles import complete_bundle, missing_door_task
+from llm.estimator.repair_plan import has_repair, reconsider
+from llm.estimator.product_needs import normalize_products
+from llm.estimator.scope_review import (
+    lighting_conversion,
+    decision_hint, explicit_title, metal_door_paint, prioritized_review, refocus_flood, unresolved_scope,
+    unsupported_procedure,
+)
 from llm.estimator.material_validation import attach_validation, validate_lines
-from llm.estimator.prompts import DEFECT_MATERIALS_PROMPT, OBSERVATION_PROMPT, SELECTION_PROMPT
+from llm.estimator.replacement import replacement_kind, replacement_options
+from llm.estimator.prompts import (
+    DEFECT_MATERIALS_PROMPT, OBSERVATION_PROMPT, SELECTION_PROMPT, TEXT_OBSERVATION_PROMPT,
+)
 from llm.estimator.schemas import DefectMaterials, Finding, Observations, Selection
 
 logger = logging.getLogger(__name__)
 
 MAX_DESCRIPTION_CHARS = 4000
+
+
+def post_rerank_neighbors(selection: Selection, candidates: list[dict], finding_id: str, threshold: float = 0.10) -> None:
+    """Пересматривает выбор, если в ТОП-3 есть кандидат с score в пределах threshold от выбранного.
+
+    Логика:
+    - Если выбранная работа имеет score, и в ТОП-3 есть работа с score ≥ (selected_score - threshold)
+    - То рассматриваем её как потенциально более подходящую (логируем для анализа)
+
+    Принимает:
+        selection: Объект Selection с works и alternatives
+        candidates: Список кандидатов работ с retrieval_score
+        finding_id: ID дефекта для фильтрации
+        threshold: Порог разницы score (по умолчанию 0.10 = 10%)
+
+    Возвращает: None (модифицирует selection in-place при необходимости)
+    """
+    finding_candidates = [c for c in candidates if finding_id in c.get("finding_ids", [])]
+    if not finding_candidates:
+        return
+
+    finding_candidates.sort(key=lambda c: finding_score(c, finding_id), reverse=True)
+    top3 = finding_candidates[:3]
+
+    for i, choice in enumerate(list(selection.works)):
+        if choice.finding_id != finding_id:
+            continue
+
+        # Находим score выбранной работы
+        selected_score = None
+        for cand in finding_candidates:
+            if cand["work_id"] == choice.work_id:
+                selected_score = finding_score(cand, finding_id)
+                break
+
+        if selected_score is None:
+            # Выбранная работа не из кандидатов (например, 1-282 fallback)
+            continue
+
+        # Проверяем ТОП-3 на близкие score
+        for rank, neighbor in enumerate(top3, start=1):
+            if neighbor["work_id"] == choice.work_id:
+                continue  # Это та же работа
+
+            neighbor_score = finding_score(neighbor, finding_id)
+            score_diff = selected_score - neighbor_score
+
+            if 0 <= score_diff <= threshold:
+                # Сосед близок по score (в пределах threshold)
+                logger.warning(
+                    "post_rerank_neighbors: выбран %s (score=%.4f), но сосед %s (score=%.4f, rank=%d) близок (diff=%.4f ≤ %.2f) для %s",
+                    choice.work_id, selected_score, neighbor["work_id"], neighbor_score, rank, score_diff, threshold, finding_id
+                )
+                # Пока только логируем, не заменяем автоматически
+                # В будущем можно добавить LLM-переоценку между этими двумя
 
 
 class EmptySelection(ValueError):
@@ -71,6 +148,7 @@ _STATUS_WARNINGS = {
 #   error — техническая ошибка модели, не решение по существу.
 RESOLUTIONS = {
     "matched": "matched",
+    "needs_review": "retrieval_unresolved",
     "no_candidates": "retrieval_unresolved",
     "model_unmatched": "retrieval_unresolved",
     "compatibility_rejected": "retrieval_unresolved",
@@ -94,12 +172,18 @@ def normalize_operation(finding: Finding, own_text: str, inspection: str) -> Non
         inspection — текст осмотра мастера.
     Возвращает: ничего.
     """
-    if finding.operation_status == "confirmed" and not inspection.strip() and not explicit_action(own_text):
+    if not finding.operation.strip():
+        finding.operation_status = "unknown"
+    elif finding.operation_status == "confirmed" and not inspection.strip() and not explicit_action(own_text):
         finding.operation_status = "inferred"
+    # Несколько гипотез проверки по симптому не определяют оплачиваемую операцию.
+    if (finding.operation_status == "inferred" and finding.possible_operations
+            and re.search(r"\b(?:или|провер\w*|диагност\w*)\b", finding.operation, re.I)):
+        finding.operation_status = "unknown"
     if finding.operation_status == "unknown" and not finding.questions:
         questions = ["Какую операцию выполнить (что именно заменить или отремонтировать)?",
                      "Сколько изделий требует работы?"]
-        if finding.environment == "outdoor" or _HEIGHT.search(own_text) or _OUTDOOR.search(own_text):
+        if finding.environment == "outdoor" or access_review(own_text) or _OUTDOOR.search(own_text):
             questions.append("Высота и способ доступа (лестница или автовышка)?")
         finding.questions = questions
 
@@ -127,6 +211,49 @@ def prepare_image(data: bytes, max_pixels: int) -> bytes:
     return buffer.getvalue()
 
 
+def _apply_history(result, trace, source, history, retriever):
+    if history is None:
+        return
+    estimate_volumes(result, trace, source, history.volumes, history.location_profile)
+    if any(w["work_id"] == a for w in result["works"] for a, _ in history.bundles):
+        complete_bundle(result, trace, source, {r.code: r for r in retriever.work_catalog()}, history.bundles)
+
+
+@track_tokens
+def analyze_priced_case(images, description, llm, retriever, per_finding=6, observation_max_tokens=1500,
+                        selection_max_tokens=3000, material_retriever=None, material_candidates=5,
+                        material_selection_max_tokens=1500, search_by_description=False, *, inspection="",
+                        history_hits=None, material_history=None, **kwargs):
+    """Граница CLI, валидации и API. Внутренний analyze_case сохраняет исходный выбор для диагностики."""
+    try:
+        result, trace = analyze_case(
+            images, description, llm, retriever, per_finding, observation_max_tokens, selection_max_tokens,
+            material_retriever, material_candidates, material_selection_max_tokens, search_by_description,
+            inspection=inspection, history_hits=history_hits, material_history=material_history,
+            preserve_works=True, **kwargs,
+        )
+    except (LLMServiceError, InputTooLong, MLServiceError) as error:
+        cause = "invalid_response" if isinstance(error.__cause__, (ValueError, TypeError)) else type(error).__name__
+        result, trace = interrupted_case(description, len(images), inspection, cause)
+        trace["failed_answers"] = getattr(error, "attempts", [])
+        try:
+            complete_draft(result, trace, description, retriever.work_catalog(),
+                           inspection=inspection, history_hits=history_hits)
+        except DraftUnavailable:
+            raise error from None
+        _apply_history(result, trace, inspection or description, material_history, retriever)
+        # Даже при ошибке первичного JSON цена работ и потребность в товарах считаются по ПЗР.
+        _finish_plan(result, trace, Selection.model_validate(trace["selection"]),
+                     Observations.model_validate(trace["observations"]), [], {}, description, inspection, images, llm,
+                     material_retriever, material_candidates, material_selection_max_tokens,
+                     material_history, True, kwargs.get("equipment_tariff_rub"), kwargs.get("equipment_tariff_unit", "шт"))
+    if not has_repair(result) and not any(w.get("fallback_reason") and w["work_id"] == UNIVERSAL_WORK_ID for w in result.get("works", ())):
+        raise DraftUnavailable("Нет объекта ремонта в исходных данных", trace=trace)
+    if result.get("draft_basis"):
+        result["provisional_total_rub"] = result["total_rub"]
+    return result, trace
+
+
 def analyze_case(
     images: list[bytes],
     description: str,
@@ -143,7 +270,15 @@ def analyze_case(
     inspection: str = "",
     linear_lamp_default: bool = False,
     equipment_tariff_rub: float | None = None,
-    equipment_tariff_unit: str = "смена",
+    equipment_tariff_unit: str = "шт",
+    use_pool_reranking: bool = True,
+    history_hits: list[Suggestion] | None = None,
+    history_slots: int = 0,
+    material_history: MaterialHistory | None = None,
+    heat_evidence: HeatEvidence | None = None,
+    preserve_works: bool = False,
+    use_hyde: bool = True,
+    use_synonyms: bool = True,
 ) -> tuple[dict, dict]:
     """Составляет черновик сметы по фотографиям одной заявки и необязательному описанию.
 
@@ -157,6 +292,11 @@ def analyze_case(
         material_retriever — поиск по прайсам поставщиков; None — смета только по работам;
         material_candidates — сколько товаров-кандидатов показывать модели на потребность;
         material_selection_max_tokens — лимит ответа модели при выборе товаров;
+        history_hits — дополнительные кандидаты из похожих заявок для общего отбора;
+        history_slots — сколько мест сохранить для истории при одном дефекте;
+        heat_evidence — частота удаления воздуха в группах истории, только для вопросов сметчику;
+        material_history — проверенные зависимости для дополнения потребностей после выбора работ;
+        preserve_works — сохранять выбранные работы при сбое сервиса подбора материалов;
         search_by_description — искать работы и по исходному тексту заявки (ветка description);
         observations — готовый результат этапа 1 (например, из сохранённого trace.json): этап 1
             не выполняется. Нужно для экспериментов, где варианты сравниваются на одинаковом входе.
@@ -179,19 +319,24 @@ def analyze_case(
 
     def validate_observations(value: Observations) -> None:
         """Проверяет, что модель ссылается только на существующие номера фото."""
+        if not images:
+            value.image_relation = "unknown"
         for finding in value.findings:
             if not images:
                 # Без фото модель по привычке пишет [1]; это не ошибка по существу — просто обнуляем.
                 finding.image_numbers = []
+                if finding.quantity_source == "photo_count":
+                    finding.quantity, finding.quantity_source, finding.quantity_evidence = 1, "unknown", ""
                 continue
             if any(n < 1 or n > len(images) for n in finding.image_numbers):
                 raise ValueError("Номера изображений выходят за пределы загруженных фото.")
 
     # --- Этап 1. Анализ фотографий. ---
     if observations is None:
-        logger.info("1/4 · Анализ фотографий…")
+        logger.info("1/4 · Анализ заявки…")
         observations, observation_raw = llm.ask_json(
-            OBSERVATION_PROMPT, {"description": description or None, "inspection": inspection or None}, images,
+            OBSERVATION_PROMPT if images else TEXT_OBSERVATION_PROMPT,
+            {"description": description or None, "inspection": inspection or None}, images,
             Observations, validate_observations, max_new_tokens=observation_max_tokens,
         )
     else:
@@ -199,6 +344,7 @@ def analyze_case(
         observations, observation_raw = observations.model_copy(deep=True), ["(из сохранённой трассировки)"]
         validate_observations(observations)
     trace: dict = {"observations": observations.model_dump(), "raw_observations": observation_raw,
+                   "observation_mode": "images" if images else "text",
                    "inspection": inspection or None}
     if not observations.findings and description:
         # Модель иногда возвращает пустой список дефектов, хотя описание называет неисправность
@@ -207,6 +353,7 @@ def analyze_case(
             finding_id="f1",
             object_name="по описанию заявки",
             visible_issue=description[:700],
+            operation_status="unknown",
             image_numbers=list(range(1, len(images) + 1)),
             search_queries=[description[:200]],
         )]
@@ -215,7 +362,16 @@ def analyze_case(
         empty = Selection(works=[], alternatives=[], unmatched_works=[], assumptions=[])
         trace.update(candidates=[], selection=empty.model_dump(), raw_selection=[])
         return make_estimate(empty, observations, [], description, len(images), inspection), trace
+    if preserve_works and not inspection and (extra := missing_door_task(description, observations.findings)):
+        trace["door_task_added"] = extra.finding_id
+        observations.findings.append(extra)
     single = len(observations.findings) == 1
+    if single and images and not inspection:
+        original = observations.findings[0]
+        focused = refocus_flood(original, description)
+        if focused is not original:
+            trace["prior_observations"] = observations.model_dump()
+            observations = observations.model_copy(update={"findings": [focused], "summary": description[:1500]})
     own_texts = {
         # Текст заявки общий: при нескольких дефектах он не переносит признаки на соседний дефект.
         f.finding_id: f"{description if single else ''} {inspection} {f.object_name} {f.visible_issue}"
@@ -231,37 +387,233 @@ def analyze_case(
     logger.info("2/4 · Поиск расценок в RAG (по %s на дефект) и выбор работ…", per_finding)
     retrieval_log: dict[str, dict] = {}
     candidates = find_candidates(retriever, observations, per_finding=per_finding, log=retrieval_log,
-                                 description=description if search_by_description else None)
+                                 description=description if search_by_description else None,
+                                 use_pool_reranking=use_pool_reranking, llm=llm,
+                                 use_hyde=use_hyde, use_synonyms=use_synonyms, history_hits=history_hits, history_slots=history_slots)
     parts: list[Selection] = []
     selection_raw: list[str] = []
     statuses: dict[str, dict] = {}
     names = {c["work_id"]: c["name"] for c in candidates}
     rejected: list[dict] = []
+    catalog = None
+
+    def register(options, fid):
+        for option in options:
+            code = option["work_id"]
+            existing = next((c for c in candidates if c["work_id"] == code), None)
+            if existing is None:
+                candidates.append(option)
+                names[code] = option["name"]
+            elif fid not in existing["finding_ids"]:
+                existing["finding_ids"].append(fid)
+
     for number, finding in enumerate(observations.findings, start=1):
         # Неясная операция (operation_status = unknown) не останавливает выбор: плановая калькуляция
         # делается по заявке и фото до осмотра, поэтому модель берёт наиболее вероятный вариант
         # (operation этапа 1), а остальные варианты и вопросы остаются в finding_details.
         logger.info("2/4 · Выбор работ: дефект %s из %s…", number, len(observations.findings))
-        part, raw, state = select_for_finding(finding, observations, candidates, description, images, llm,
-                                              selection_max_tokens, inspection)
-        # Код проверяет явные противоречия «операция дефекта — расценка» и отметки модели «no».
-        dropped = []
-        for bucket in (part.works, part.alternatives):
-            for choice in list(bucket):
-                reasons = work_conflicts(finding.operation, finding.environment, names.get(choice.work_id, ""))
-                reasons += [f"модель отметила несоответствие: {axis}" for axis in model_mismatches(choice)]
-                if reasons:
-                    bucket.remove(choice)
-                    dropped.append({**choice.model_dump(), "rejection_reasons": reasons})
-        if dropped:
-            rejected += dropped
-            state["compatibility_rejected"] = [{"work_id": d["work_id"], "reasons": d["rejection_reasons"]}
-                                               for d in dropped]
-            if state["status"] == "matched" and not part.works and not part.alternatives:
-                state["status"] = "compatibility_rejected"
+        options = candidates
+        first = None
+        unrelated = retrieval_log[finding.finding_id].get("history_unrelated", [])
+        history_support = {hit.code: hit.support for hit in history_hits or [] if hit.code not in unrelated} if single else {}
+        source = (inspection or description) if single else ""
+        procedure_source = description_for_finding(inspection or description, finding, len(observations.findings))
+        scope = unresolved_scope(finding, source, shared_description=(inspection or description) if images and not single else "")
+        # Проверяем независимые группы аналогов до выбора. Не превращаем план в подтверждённый диагноз.
+        heat_plan = None
+        if (preserve_works and single and not inspection and heat_evidence and heat_evidence.recommend
+                and local_heat_loss(source) and finding.environment != "outdoor"):
+            if catalog is None:
+                catalog = retriever.work_catalog()
+            heat_plan = next((r for r in catalog if r.code == "2-190" and r.unit == "стояк"
+                              and r.unit_price and r.unit_price > 0
+                              and r.name.lower().startswith("удаление воздуха из системы теплоснабжения")), None)
+            if heat_plan:
+                fid = finding.finding_id
+                options = [{**_candidate(heat_plan, 0), "finding_ids": [fid]}]
+                register(options, fid)
+                retrieval_log[fid]["planning_evidence"] = {
+                    "code": heat_plan.code, "groups": heat_evidence.groups, "support": heat_evidence.supporting,
+                }
+        exact_title = explicit_title(source)
+        paint_title = metal_door_paint(source, finding.object_name, finding.visible_issue) if not exact_title else None
+        if exact_title or paint_title:
+            if catalog is None:
+                catalog = retriever.work_catalog()
+            focused = [{**_candidate(rate, 0), "finding_ids": [finding.finding_id]} for rate in catalog
+                       if rate.code != UNIVERSAL_WORK_ID and rate.unit_price and rate.unit_price > 0
+                       and re.search(exact_title or paint_title, rate.name, re.I)
+                       and (not paint_title or rate.unit == "м2")
+                       and not work_conflicts(source, finding.environment, rate.name)]
+            if len(focused) == 1:
+                options = focused
+                register(options, finding.finding_id)
+                key = "explicit_work" if exact_title else "surface_match"
+                retrieval_log[finding.finding_id][key] = options[0]["work_id"]
+        focused_work = bool({"explicit_work", "surface_match"} & retrieval_log[finding.finding_id].keys())
+        denied = {c["work_id"] for c in options if finding.finding_id in c["finding_ids"]
+                  and excluded_lamp_change(source, c["name"])}
+        if denied:
+            options = [c for c in options if c["work_id"] not in denied]
+            retrieval_log[finding.finding_id]["excluded_by_description"] = sorted(denied)
+        kind = None if focused_work or heat_plan else replacement_kind(finding, source)
+        replacement = None
+        if kind and (kind not in {"fixture", "exact"} or action_of(source) == "replacement" or any(
+                finding.finding_id in c["finding_ids"] and action_of(c["name"]) in {"removal", "installation"}
+                for c in options)):
+            if catalog is None:
+                catalog = retriever.work_catalog()
+            replacement = replacement_options(kind, finding, source, catalog)
+        if replacement:
+            codes = [rate.code for rate in replacement.rates]
+            retrieval_log[finding.finding_id]["replacement_mode"] = replacement.mode
+            if replacement.mode == "review" or len(codes) > per_finding:
+                statuses[finding.finding_id] = {
+                    "status": "needs_review", "catalog_matches": codes, "prompt_candidates": [],
+                    "review_reason": "valve_conditions" if kind == "valve" else "replacement_conditions",
+                }
+                continue
+            options = [{**_candidate(rate, 0), "finding_ids": [finding.finding_id]}
+                       for rate in replacement.rates]
+            register(options, finding.finding_id)
+        explicit_source = ("explicit_work" in retrieval_log[finding.finding_id]
+                           or (replacement is not None and action_of(source) == "replacement"))
+        for attempt in range(2):
+            blocked = []
+            part, raw, state = select_for_finding(finding, observations, options, description, images, llm,
+                                                  selection_max_tokens, inspection, history_support=history_support,
+                                                  retry=first is not None, explicit_source=explicit_source)
+            if heat_plan:
+                state["planning_basis"] = retrieval_log[finding.finding_id]["planning_evidence"]
+            if attempt == 0 and not replacement:
+                post_rerank_neighbors(part, options, finding.finding_id, threshold=0.10)
+            # Код проверяет явные противоречия «операция дефекта — расценка» и отметки модели «no».
+            dropped = []
+            conversion = lighting_conversion(procedure_source, history_support) if finding.environment != "outdoor" else None
+            if any(w.work_id == "2-228" for w in part.works):
+                state["lighting_conversion"] = conversion or "unsupported"
+            for bucket in (part.works, part.alternatives):
+                for choice in list(bucket):
+                    operation = source if explicit_source else finding.operation
+                    is_conversion = (choice.work_id == "2-228" and
+                                     names.get(choice.work_id, "").lower().startswith("модернизация люминесцентного"))
+                    if is_conversion and conversion and finding.environment != "outdoor":
+                        operation = "Модернизация люминесцентного светильника"
+                    reasons = work_conflicts(operation, finding.environment, names.get(choice.work_id, ""))
+                    if is_conversion and bucket is part.works and not conversion:
+                        reasons.append("Нет достаточных оснований для переоборудования")
+                        blocked.append({"work_id": choice.work_id, "reason": reasons[-1]})
+                    if is_conversion and conversion == "possible" and bucket is part.works and (
+                            choice.operation_match != "yes" or choice.object_match != "yes"
+                            or any(w.work_id in {"2-218", "2-219", "2-220"} for w in part.works)):
+                        reasons.append("Для гипотезы о переоборудовании требуется однозначный выбор объекта и операции")
+                    reason = unsupported_procedure(procedure_source, names.get(choice.work_id, ""))
+                    if heat_plan and choice.work_id == heat_plan.code and reason and reason.startswith("По отсутствию"):
+                        reason = None
+                    if reason:
+                        blocked.append({"work_id": choice.work_id, "reason": reason})
+                        reasons.append(reason)
+                    reasons += [f"модель отметила несоответствие: {axis}" for axis in model_mismatches(choice)]
+                    if reasons:
+                        bucket.remove(choice)
+                        dropped.append({**choice.model_dump(), "rejection_reasons": reasons})
+            if any(w.work_id == "2-228" for w in part.works):
+                for other in part.works.copy():
+                    if other.work_id in {"2-218", "2-219", "2-220"}:
+                        part.works.remove(other)
+                        dropped.append({**other.model_dump(), "rejection_reasons": ["Лампа учтена в модернизации"]})
+                if conversion in {"history", "possible"}:
+                    part.assumptions.append("Переоборудование светильника под LED предполагается по аналогам.")
+                if conversion == "technology":
+                    part.assumptions.append("При переходе на LED предполагается переделка светильника.")
+            if dropped:
+                rejected += dropped
+                state["compatibility_rejected"] = [{"work_id": d["work_id"], "reasons": d["rejection_reasons"]}
+                                                   for d in dropped]
+                if state["status"] == "matched" and not part.works and not part.alternatives:
+                    state["status"] = "compatibility_rejected"
+            if blocked:
+                state["unsupported_procedures"] = blocked
+            if replacement:
+                state["catalog_matches"] = codes
+                chosen = {w.work_id for w in part.works}
+                complete = (chosen == set(codes) if replacement.mode == "pair" else len(chosen) == 1)
+                if not complete and state["status"] in FALLBACK_STATUSES | {"matched"}:
+                    state["selection_status"] = state["status"]
+                    state["status"] = "needs_review"
+                    state["review_reason"] = "replacement_conditions"
+                    part.works.clear()
+                    part.alternatives.clear()
+                break
+            # «Проверить причину» ещё не определяет, какую процедуру оплачивать.
+            # При конкретной предполагаемой операции (например, смене лампы)
+            # прежний режим предварительной сметы сохраняется.
+            if (not heat_plan and (part.works or part.alternatives) and finding.operation_status == "unknown"
+                    and re.search(r"\b(?:провер\w*|диагност\w*)\b", finding.operation, re.I)
+                    and not explicit_action(f"{source} {finding.operation}")):
+                state["review_reason"] = "diagnosis_only"
+                state["proposed_works"] = [choice.model_dump() for choice in [*part.works, *part.alternatives]]
+                state["status"] = "needs_review"
+                part.works.clear()
+                part.alternatives.clear()
+            if heat_plan and not part.works:
+                state.update(selection_status=state["status"], status="needs_review",
+                             catalog_matches=[heat_plan.code], review_reason="plan_from_analogues")
+                part.alternatives.clear()
+                break
+            if first is not None:
+                # Только одна дополнительная попытка. Повторный отказ не даёт права начислить час.
+                state["initial_selection"] = first
+                state["catalog_matches"] = first["catalog_matches"]
+                if state["status"] in FALLBACK_STATUSES:
+                    state["status"] = "needs_review"
+                break
+            if state["status"] not in FALLBACK_STATUSES:
+                break
+            if catalog is None:
+                catalog = retriever.work_catalog()
+            # Общий текст при нескольких дефектах может описывать соседнюю работу.
+            matches = catalog_matches(finding, catalog, source)
+            if focused_work:
+                matches = options
+            matches = [c for c in matches if not unsupported_procedure(procedure_source, c["name"])]
+            state["catalog_matches"] = [c["work_id"] for c in matches]
+            if not matches:
+                # Отказ при неизвестной операции не подтверждает отсутствие расценки.
+                if finding.operation_status == "unknown" or denied or scope or blocked:
+                    state["review_reason"] = "operation_unknown"
+                    state["selection_status"] = state["status"]
+                    state["status"] = "needs_review"
+                break
+            options = [c for c in matches if Decimal(c["unit_price_rub"]) > 0][:per_finding]
+            shown = {c["work_id"] for c in state["prompt_candidates"]}
+            if not options or shown == {c["work_id"] for c in options}:
+                state["status"] = "needs_review"
+                break
+            first = state
+            selection_raw += raw
+            register(options, finding.finding_id)
+        if state["status"] == "needs_review" and scope:
+            if catalog is None:
+                catalog = retriever.work_catalog()
+            state["scope_review"] = prioritized_review(
+                scope, source, catalog, heat_evidence if not inspection else None, per_finding)
+            state["scope_review"]["options"] = [
+                o for o in state["scope_review"]["options"] if not excluded_lamp_change(source, o["name"])]
         parts.append(part)
         selection_raw += raw
         statuses[finding.finding_id] = state
+    # Не возвращаем отвергнутую гипотезу в карточку дефекта и проверку материалов.
+    # Первоначальный разбор остаётся отдельно в trace.observations.
+    if single and parts and parts[0].works:
+        original = observations.findings[0]
+        state = statuses[original.finding_id]
+        if state.get("operation_source") and state["status"] == "matched":
+            operation = " + ".join(names[w.work_id] for w in parts[0].works)
+            resolved = original.model_copy(update={
+                "operation": operation[:200], "operation_status": "confirmed", "possible_operations": [],
+            })
+            observations = observations.model_copy(update={"findings": [resolved]})
     selection = Selection(
         works=[w for part in parts for w in part.works][:15],
         alternatives=[w for part in parts for w in part.alternatives][:10],
@@ -272,12 +624,7 @@ def analyze_case(
     # --- Этап 3. Сопоставление «работ без расценки», проверка и расчёт. ---
     logger.info("3/4 · Проверка кодов, объёмов и расчёт стоимости…")
     trace.update(candidates=candidates, raw_selection=selection_raw, selection_model=selection.model_dump())
-    # Отказ модели (unmatched_works) не перекрывается похожей по тексту работой: раньше reranker
-    # сопоставлял текст отказа с кандидатами, и в смету попадали работы, которые модель отвергла
-    # («Установка полотенцесушителя» для инфостенда). Отказ — это 1-282 с подсказками ниже.
     trace.update(selection=selection.model_dump())
-    # Дефектам с подтверждённым отсутствием работы (no_candidates, model_unmatched) — универсальная
-    # «Ремонтные работы» с подсказками ближайших позиций ПЗР (требование заказчика).
     # Правило владельца (под флагом): в МОП при неизвестном типе лампы — 2-220 вместо 2-218/2-219.
     if linear_lamp_default:
         trace["lamp_default"] = apply_linear_lamp_default(selection, observations, candidates, retriever,
@@ -291,6 +638,23 @@ def analyze_case(
         for finding_id, state in statuses.items()
     }
     result = make_estimate(selection, observations, candidates, description, len(images), inspection)
+    for line in result["works"]:
+        if line["work_id"] == "2-228" and statuses[line["finding_id"]].get("lighting_conversion") in {
+            "history", "possible", "technology",
+        }:
+            line.update(provisional=True, charged=False)
+            result.update(requires_approval=True, calculation_complete_for_selected_works=False,
+                          selected_works_total_rub=None)
+        evidence = statuses[line["finding_id"]].get("planning_basis")
+        if evidence and evidence["code"] == line["work_id"]:
+            note = (f"Плановое удаление воздуха по аналогам ({evidence['support']} из {evidence['groups']} "
+                    "групп с локальным отсутствием тепла). Причина предполагается.")
+            line.update(provisional=True, charged=False, reason=note)
+            result.update(draft_basis="history", requires_approval=True,
+                          calculation_complete_for_selected_works=False, selected_works_total_rub=None)
+            result["assumptions"].append(note)
+            trace["draft"] = {"basis": "history", "codes": [line["work_id"]], "charged": False,
+                              "prior_works": [], "evidence": evidence}
     for item in rejected:
         result["rejected_choices"].append(item)
         result["warnings"].append(f"Позиция {item['work_id']} отклонена для {item['finding_id']}: "
@@ -316,14 +680,79 @@ def analyze_case(
         }
         for f in observations.findings
     }
+    for line in result["works"]:
+        if line["quantity_status"] not in {"estimate", "needs_confirmation"}:
+            continue
+        detail = result["finding_details"][line["finding_id"]]
+        question = f"Уточните объём по ПЗР {line['work_id']} в единицах «{line['unit']}»."
+        detail.setdefault("quantity_review", []).append({
+            "work_id": line["work_id"], "unit": line["unit"], "minimum_applied": line["minimum_applied"],
+        })
+        detail["questions"] = [*detail["questions"], question]
     for finding_id, state in statuses.items():
+        if state["status"] == "needs_review":
+            detail = result["finding_details"][finding_id]
+            codes = state.get("catalog_matches", [])[:per_finding]
+            if "catalog_matches" in state:
+                detail["catalog_matches"] = codes
+            if "review_reason" in state:
+                detail["review_reason"] = state["review_reason"]
+            if review := state.get("scope_review"):
+                detail["scope_review"] = review
+                detail["questions"] = list(dict.fromkeys([review["question"], *detail["questions"]]))
+            if state.get("proposed_works"):
+                proposed = list(dict.fromkeys(w["work_id"] for w in state["proposed_works"]))
+                detail["proposed_codes"] = proposed
+                question = f"уточните причину дефекта. Предложенные работы {', '.join(proposed)} не начислены"
+            elif state.get("review_reason") == "valve_conditions":
+                question = "уточните тип соединения и диаметр арматуры, проверьте состав замены"
+                detail["questions"] = [*detail["questions"], question]
+            elif review:
+                question = review["question"].rstrip(".")
+            elif codes:
+                question = f"проверьте конкретные расценки ПЗР {', '.join(codes)}"
+            else:
+                question = "уточните операцию при осмотре и проверьте расценку ПЗР"
+            result["warnings"].append(f"Для {finding_id} {question}. Работа 1-282 не начислена.")
         if state["status"] in _STATUS_WARNINGS:
             result["warnings"].append(
                 f"Для {finding_id} {_STATUS_WARNINGS[state['status']]} — работа не назначена, нужна ручная проверка."
             )
-    # Техника (автовышка и т. п.) — отдельный необязательный блок, не материалы; стоимость не считается.
+    if preserve_works:
+        votes = {hit.code: hit.support for hit in history_hits or []}
+        if not has_repair(result) or (not inspection and reconsider(description.lower().replace("ё", "е"), result, votes)):
+            if catalog is None:
+                catalog = retriever.work_catalog()
+            complete_draft(result, trace, description, catalog, inspection=inspection, history_hits=history_hits)
+        _apply_history(result, trace, inspection or description, material_history, retriever)
+    # Проверка доступа нужна и при нерешённом выборе ПЗР. Общий сигнал не привязываем к чужой работе.
+    source = f"{description} {inspection}"
+    for fid, detail in result["finding_details"].items():
+        own = f"{detail['object']} {detail['symptom']}"
+        access = access_review(source) if single else None
+        access = access or access_review(own)
+        if access:
+            detail["access"] = access
+            detail["questions"] = [*detail["questions"], access["question"]]
+            result["warnings"].append(f"Для {fid} проверьте доступ. {access['question']}")
+    if not single and access_review(source) and not any("access" in d for d in result["finding_details"].values()):
+        result["warnings"].append("Уточните, к какой работе относится высотный доступ и как его обеспечить.")
+    return _finish_plan(result, trace, selection, observations, candidates, names, description, inspection, images, llm,
+                        material_retriever, material_candidates, material_selection_max_tokens, material_history,
+                        preserve_works, equipment_tariff_rub, equipment_tariff_unit)
+
+
+def _finish_plan(result, trace, selection, observations, candidates, names, description, inspection, images, llm,
+                 material_retriever, material_candidates, material_selection_max_tokens, material_history,
+                 preserve_works, equipment_tariff_rub, equipment_tariff_unit):
+    single = len(observations.findings) <= 1
+    findings_for_equipment = {f.finding_id: f.model_dump() for f in observations.findings}
+    for line in result["works"]:
+        if line.get("provisional"):
+            findings_for_equipment.setdefault(line["finding_id"], {"object_name": line["name"]})
+    # Отдельная тарификация после расчёта материалов.
     equipment, equipment_warnings = equipment_requirements(
-        result["works"], {f.finding_id: f.model_dump() for f in observations.findings}, description, inspection,
+        result["works"], findings_for_equipment, description, inspection,
     )
     if equipment:
         result["equipment_requirements"] = equipment
@@ -334,7 +763,7 @@ def analyze_case(
         logger.info("4/4 · Подбор материалов и поставщиков…")
         # У «Ремонтных работ» нет состава — материалы модель определяет по самому дефекту.
         # Единственный источник: дефекты, которым 1-282 поставлена как fallback (statuses).
-        fallback_findings = {f for f, state in statuses.items() if state.get("fallback_reason") in FALLBACK_STATUSES}
+        fallback_findings = {w["finding_id"] for w in result["works"] if w["work_id"] == UNIVERSAL_WORK_ID}
         trace.update(raw_defect_materials=suggest_defect_materials(
             selection, observations, fallback_findings, description, images, llm, material_selection_max_tokens,
         ))
@@ -343,9 +772,31 @@ def analyze_case(
         needs = collect_needs(selection, result["works"])
         # Чек-лист (EXP-C6): обязательные материалы по виду работы, если модель их не запросила.
         trace["checklist_needs"] = add_checklist_needs(needs, result["works"])
-        lines, not_found, material_trace = price_materials(
-            needs, description, images, llm, material_retriever, material_candidates, material_selection_max_tokens,
-        )
+        # Состав работы ПЗР (EXP-C9): что по составу ставится («с закреплением хомутом») — без модели.
+        trace["composition_needs"] = add_composition_needs(
+            needs, result["works"], {c["work_id"]: c.get("composition", "") for c in [*candidates, *result["works"]]})
+        if material_history is not None:
+            trace["material_history"] = {"sha256": material_history.sha256,
+                                         "decisions": material_history.supplement(needs, result["works"], inspection or description)}
+        trace["product_adjustments"] = normalize_products(
+            needs, result["works"], (inspection or description) if single else "")
+        if material_history is not None and single:
+            trace["material_history"]["lamp_bases"] = material_history.specialize(needs, inspection or description)
+        result["assumptions"].extend(n["planning_assumption"] for n in needs if "planning_assumption" in n)
+        if preserve_works:
+            result["material_requirements"] = [
+                {k: n[k] for k in ("work_id", "finding_id", "query", "unit", "qty_per_work_unit", "work_quantity",
+                                   "planning_assumption", "planned_need_qty") if k in n} for n in needs
+            ]
+        try:
+            lines, not_found, material_trace = price_materials(
+                needs, description, images, llm, material_retriever, material_candidates, material_selection_max_tokens,
+            )
+        except (LLMServiceError, MLServiceError, InputTooLong) as error:
+            if not preserve_works:
+                raise
+            lines, not_found = [], []
+            material_trace = {"material_needs": needs, "material_selection_error": type(error).__name__}
         trace.update(material_trace)
         # Проверка совместимости «материал — работа» (B2.1): меняет только список материалов.
         # В подтверждённую калькуляцию идут ALLOW; REVIEW — отдельной суммой; REJECT — исключены.
@@ -354,8 +805,8 @@ def analyze_case(
         works_info = {
             (line["finding_id"], line["work_id"]): {
                 "work_id": line["work_id"], "name": line["name"],
-                "section": sections.get(line["work_id"], {}).get("section", ""),
-                "composition": sections.get(line["work_id"], {}).get("composition", ""),
+                "section": sections.get(line["work_id"], {}).get("section", line.get("section", "")),
+                "composition": line.get("composition", ""),
                 "finding_text": " ".join(filter(None, (
                     getattr(findings.get(line["finding_id"]), field, "") for field in
                     ("object_name", "visible_issue", "operation")))),
@@ -366,9 +817,15 @@ def analyze_case(
         trace["material_validation"] = validation_log
         attach_materials(result, allowed, not_found)
         attach_validation(result, lines, review, rejected, validation_log)
+        if "material_selection_error" in material_trace:
+            result["material_selection_error"] = material_trace["material_selection_error"]
+            result["materials_priced"] = False
+            result["warnings"].append("Не получен корректный выбор товаров. Материалы не включены в итог.")
     # Техника по тарифу владельца (если задан): подтверждённая — в итог, вероятная — в предварительный.
     if equipment_tariff_rub is not None:
         price_equipment(result, Decimal(str(equipment_tariff_rub)), equipment_tariff_unit)
+    if preserve_works:
+        check_low_cost(result, trace, material_history)
     return result, trace
 
 
@@ -461,6 +918,10 @@ def select_for_finding(
     llm: LLMServiceClient,
     max_new_tokens: int,
     inspection: str = "",
+    *,
+    history_support: dict[str, int] | None = None,
+    retry: bool = False,
+    explicit_source: bool = False,
 ) -> tuple[Selection, list[str], dict]:
     """Выбор работ моделью для одного дефекта: его кандидаты и только его фото.
 
@@ -481,11 +942,13 @@ def select_for_finding(
         llm — клиент LLM-сервиса;
         max_new_tokens — лимит длины ответа;
         inspection — запись осмотра мастера ("" — нет).
+        history_support — число похожих заявок для показанных кодов, без исходных текстов и цен.
+        explicit_source — операция уже определена по заявке или осмотру и полному ПЗР.
     Возвращает: кортеж (выбор по этому дефекту, сырые ответы модели, состояние для трассировки:
         {"status", "prompt_candidates", "error"?, "raw"}).
     """
     own = sorted((c for c in candidates if finding.finding_id in c["finding_ids"]),
-                 key=lambda c: c["retrieval_score"], reverse=True)
+                 key=lambda c: finding_score(c, finding.finding_id), reverse=True)
     empty = Selection(works=[], alternatives=[], unmatched_works=[], assumptions=[])
     if not own:
         unmatched = empty.model_copy(update={"unmatched_works": [f"{finding.object_name}: {finding.visible_issue}"]})
@@ -494,11 +957,18 @@ def select_for_finding(
     # Только фото этого дефекта, с новой нумерацией 1..k.
     numbers = [n for n in finding.image_numbers if 1 <= n <= len(images)]
     local_finding = finding.model_copy(update={"image_numbers": list(range(1, len(numbers) + 1))})
-    local_observations = {
-        "summary": observations.summary,
-        "findings": [local_finding.model_dump()],
-        "unknowns": observations.unknowns,
-    }
+    # Поисковые запросы и общий пересказ содержат гипотезы и сведения о других дефектах.
+    if explicit_source:
+        # При однозначном запросе второй пересказ способен подменить саму просьбу.
+        # Исходный разбор сохраняется в trace, выбор опирается на описание, осмотр и фото.
+        local_data = local_finding.model_dump(include={"finding_id", "image_numbers"})
+    else:
+        # Альтернативные гипотезы первого этапа не являются дополнительными поручениями.
+        local_data = local_finding.model_dump(exclude={"search_queries", "questions", "possible_operations"})
+        if finding.quantity_source in {"unknown", "inferred"}:
+            for key in ("quantity", "quantity_evidence"):
+                local_data.pop(key, None)
+    local_observations = {"findings": [local_data]}
     for limit in sorted({len(own), 4, 3}, reverse=True):
         if limit > len(own):
             continue
@@ -506,11 +976,46 @@ def select_for_finding(
         # finding_ids — только этот дефект, чтобы модель не привязывала работу к чужому.
         prompt_candidates = [{**{k: c[k] for k in ("work_id", "name", "composition", "unit")},
                               "finding_ids": [finding.finding_id]} for c in own[:limit]]
+        for item in prompt_candidates:
+            if history_support and item["work_id"] in history_support:
+                item["history_support"] = history_support[item["work_id"]]
         own_text = description_for_finding(description, finding, len(observations.findings))
         payload = {"description": own_text or None, "inspection": inspection or None,
                    "observations": local_observations, "CANDIDATES": prompt_candidates}
+        hint = decision_hint(inspection or own_text) if len(observations.findings) == 1 else None
+        if any(c["work_id"] == "2-228" for c in prompt_candidates):
+            basis = lighting_conversion(inspection or own_text, history_support or {}) if finding.environment != "outdoor" else None
+            payload["lighting_check"] = (
+                "Сравни смену лампы, замену корпуса и переделку под LED. Выбери одну технологию. "
+                "У модернизации единица расчёта — лампа. " + {
+                    "explicit": "Переоборудование указано в описании.",
+                    "technology": "Есть признаки перехода с люминесцентных ламп на LED. Проверь необходимость переделки.",
+                    "history": "По аналогам вероятно переоборудование. Отметь допущение.",
+                    "possible": "В похожих случаях встречалась переделка. Сравни с обычной сменой по history_support. "
+                                "При сомнениях оставь переделку в alternatives.",
+                    None: "Переоборудование не подтверждено. Рассматривай его только в alternatives.",
+                }[basis]
+            )
+        if explicit_source:
+            hint = ("Заявка на предстоящие работы. Операция прямо названа в inspection или description. "
+                    "Сопоставь по исходному тексту. Не требуй подтверждения выполнения или перечисления "
+                    "всех подготовительных шагов из состава расценки. Спуск, сброс и удаление воздуха "
+                    "обозначают одну операцию. Откачка воды насосом означает водоотлив.")
+        if hint:
+            payload["operation_check"] = hint
+        if retry:
+            payload["catalog_check"] = (
+                "Это уточнённый список из полного ПЗР. Сравни каждую операцию с первичным текстом. "
+                "Если совпадают действие, объект и условия, выбери код даже при неизвестном количестве. "
+                "При отказе назови для каждого кода конкретное противоречие или недостающее условие."
+            )
         validator = _selection_validator(finding.finding_id, {c["work_id"] for c in prompt_candidates})
-        state = {"prompt_candidates": [{k: c[k] for k in ("work_id", "name")} for c in prompt_candidates]}
+        state = {"prompt_candidates": [{k: c[k] for k in ("work_id", "name", "history_support") if k in c}
+                                       for c in prompt_candidates]}
+        if hint:
+            state["operation_check"] = hint
+        if explicit_source:
+            state["operation_source"] = "inspection" if inspection else "description"
         try:
             part, raw = llm.ask_json(SELECTION_PROMPT, payload, [images[n - 1] for n in numbers], Selection,
                                      validator, max_new_tokens=max_new_tokens)
@@ -528,7 +1033,7 @@ def select_for_finding(
         for choice in [*part.works, *part.alternatives]:
             choice.image_numbers = [numbers[n - 1] for n in choice.image_numbers if 1 <= n <= len(numbers)]
         status = "matched" if part.works or part.alternatives else "model_unmatched"
-        return part, raw, {**state, "status": status, "raw": raw}
+        return part, raw, {**state, "status": status, "raw": raw, "unmatched_works": part.unmatched_works}
     raise LLMServiceError("Дефект слишком объёмный для модели даже с 3 кандидатами. Разделите заявку по участкам.")
 
 
@@ -565,9 +1070,23 @@ def suggest_defect_materials(
             continue
         finding = findings[choice.finding_id]
         numbers = [n for n in finding.image_numbers if 1 <= n <= len(images)]
+        # Расширенный контекст для подбора материалов:
+        # - operation: что нужно сделать (замена, ремонт, покраска)
+        # - environment: где объект (indoor/outdoor/unknown)
+        # - unmatched_explanation: почему не подошли кандидаты из справочника
+        defect_context = {
+            "object": finding.object_name,
+            "issue": finding.visible_issue,
+            "operation": finding.operation or "неизвестно",
+            "operation_status": finding.operation_status,
+            "environment": finding.environment,
+        }
+        if finding.possible_operations:
+            defect_context["possible_operations"] = finding.possible_operations
         payload = {
             "description": description or None,
-            "defect": {"object": finding.object_name, "issue": finding.visible_issue},
+            "defect": defect_context,
+            "unmatched_explanation": choice.reason,  # Почему кандидаты не подошли
         }
         try:
             answer, raw = llm.ask_json(DEFECT_MATERIALS_PROMPT, payload, [images[n - 1] for n in numbers],

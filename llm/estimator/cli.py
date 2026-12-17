@@ -16,14 +16,18 @@ import argparse
 import json
 import logging
 import sys
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
 from llm.estimator.config import build_llm_client, get_estimator_settings
+from llm.estimator.material_history import MaterialHistory
 from llm.estimator.estimate import estimate_csv
-from llm.estimator.pipeline import analyze_case, prepare_image
+from llm.estimator.pipeline import analyze_priced_case as analyze_case, prepare_image
 from rag.config import get_settings
 from rag.db import get_session_factory
+from rag.history import HistoryIndex
+from llm.estimator.equipment_catalog import EQUIPMENT_CATALOG
 from rag.ml_client import build_ml_client
 from rag.prices_db import get_prices_session_factory
 from rag.retriever import HybridRetriever, MaterialRetriever
@@ -51,6 +55,34 @@ def save_trace(run_dir: Path, trace: dict) -> Path | None:
     return path
 
 
+def analyze_with_settings(images, description, llm, retriever, material_retriever, settings, inspection="",
+                          *, history: HistoryIndex | None = None, task_id: int | None = None, history_slots: int = 0,
+                          material_history: MaterialHistory | None = None, use_hyde=True, use_synonyms=True):
+    """Общие параметры локального CLI и диагностического прогона."""
+    hits, equipment = history.search_with_equipment(description, exclude_id=task_id) if history is not None else (None, [])
+    estimate, trace = analyze_case(
+        images, description, llm, retriever, settings.candidates_per_finding,
+        settings.observation_max_tokens, settings.selection_max_tokens,
+        material_retriever, settings.material_candidates, settings.material_selection_max_tokens,
+        settings.search_by_description, inspection=inspection,
+        linear_lamp_default=settings.default_linear_lamps_common_areas,
+        equipment_tariff_rub=settings.aerial_platform_tariff_rub,
+        equipment_tariff_unit=settings.aerial_platform_tariff_unit,
+        use_pool_reranking=True, history_hits=hits, history_slots=history_slots,
+        heat_evidence=history.heat if history is not None and task_id not in history.ids else None,
+        material_history=material_history, use_hyde=use_hyde, use_synonyms=use_synonyms,
+    )
+    if history is not None:
+        trace["history"] = {"sha256": history.sha256, "slots": history_slots, "suggestions": [asdict(h) for h in hits],
+                            "equipment": [asdict(h) for h in equipment]}
+        for hint in equipment:
+            if not any(r.get("equipment_code") == hint.code for r in estimate.get("equipment_requirements", [])):
+                name = EQUIPMENT_CATALOG[hint.code]["name"]
+                estimate.setdefault("warnings", []).append(
+                    f"В похожих заявках встречалась техника «{name}» ({hint.support}). Уточните доступ на осмотре.")
+    return estimate, trace
+
+
 def main(argv: list[str] | None = None) -> int:
     """Читает фото, запускает конвейер, печатает итог и сохраняет файлы сметы.
 
@@ -62,19 +94,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-d", "--description", default="", help="описание заявки (необязательно)")
     parser.add_argument("--inspection", default="", help="запись осмотра мастера до ремонта (необязательно)")
     parser.add_argument("--out", type=Path, default=Path("results"), help="папка для результатов")
+    parser.add_argument("--no-hyde", action="store_true", help="отключить поисковую ветку HyDE")
+    parser.add_argument("--no-synonyms", action="store_true", help="отключить поисковую ветку синонимов")
     parser.add_argument("--no-materials", action="store_true", help="не подбирать материалы (только работы)")
+    parser.add_argument("--material-history", type=Path, help="справочник списаний v2, путь к materials.json")
+    parser.add_argument("--history", action="store_true", help="расширить пул кодами из локальной истории АВР")
+    parser.add_argument("--history-slots", type=int, default=0, help="места для подсказок внутри лимита кандидатов")
+    parser.add_argument("--task-id", type=int, help="исключить из истории заявку с этим ID")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
     settings = get_estimator_settings()
+    if args.material_history and args.no_materials:
+        parser.error("--material-history несовместим с --no-materials")
+    if args.history_slots and (not args.history or not 0 < args.history_slots < settings.candidates_per_finding):
+        parser.error("--history-slots требует --history и числа меньше лимита кандидатов")
     if len(args.photos) > settings.max_images:
         parser.error(f"не больше {settings.max_images} фото")
     if not args.photos and not args.description.strip():
         parser.error("нужно хотя бы одно фото или описание (-d)")
     images = [prepare_image(path.read_bytes(), settings.max_image_pixels) for path in args.photos]
 
+    history = HistoryIndex.load() if args.history else None
+    material_history = MaterialHistory.load(args.material_history, [args.task_id]) if args.material_history else None
     rag_settings = get_settings()
     llm = build_llm_client(settings)
     ml = build_ml_client(rag_settings)
@@ -82,14 +126,10 @@ def main(argv: list[str] | None = None) -> int:
     with get_session_factory()() as session, get_prices_session_factory()() as prices_session:
         retriever = HybridRetriever(session, ml, rag_settings)
         material_retriever = None if args.no_materials else MaterialRetriever(prices_session, ml, rag_settings)
-        result, trace = analyze_case(
-            images, args.description, llm, retriever, settings.candidates_per_finding,
-            settings.observation_max_tokens, settings.selection_max_tokens,
-            material_retriever, settings.material_candidates, settings.material_selection_max_tokens,
-            settings.search_by_description, inspection=args.inspection,
-            linear_lamp_default=settings.default_linear_lamps_common_areas,
-            equipment_tariff_rub=settings.aerial_platform_tariff_rub,
-            equipment_tariff_unit=settings.aerial_platform_tariff_unit,
+        result, trace = analyze_with_settings(
+            images, args.description, llm, retriever, material_retriever, settings, args.inspection,
+            history=history, task_id=args.task_id, history_slots=args.history_slots,
+            material_history=material_history, use_hyde=not args.no_hyde, use_synonyms=not args.no_synonyms,
         )
     # Какой файл стал «изображением N» промпта — для аудита соответствия фото заявке.
     trace["photo_manifest"] = [{"image_number": n, "file": str(path)} for n, path in enumerate(args.photos, start=1)]
@@ -103,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- Краткий итог в терминал. ---
     print(f"\n{result['summary']}\n")
+    if result.get("draft_basis"):
+        print("ПРЕДВАРИТЕЛЬНО. Не начислять до подтверждения сметчиком.")
     for line in result["works"]:
         # «≈» — объём оценён моделью (в заявке не было чисел), его нужно проверить.
         qty = (("≈" if line["quantity_source"] == "estimate" else "") + line["quantity"]) if line["quantity"] else "?"
@@ -123,8 +165,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  [не подобран ] {item['query'][:58]:<58} — {item['reason']}")
         print(f"Материалы итого: {result['materials_total_rub'] or '—'} руб. · Всего: {result['total_rub'] or '—'} руб.")
     for item in result.get("equipment_requirements", []):
+        price = {"included_in_rate": "стоимость в расценке", "shared_order": "общий выезд"}.get(
+            item["pricing_status"], "стоимость не рассчитана")
+        if item.get("amount_rub"):
+            price = item["amount_rub"] + (" руб. в итоге" if item["included_in_total"] else " руб. предварительно")
         print(f"\nТехника: {item['name']} ({item['technical_name']}) для {item['finding_id']} — "
-              f"{'стоимость в расценке' if item['pricing_status'] == 'included_in_rate' else 'стоимость не рассчитана'}"
+              f"{price}"
               f"{', требует подтверждения' if item['needs_human_confirmation'] else ''}.")
     for warning in result["warnings"]:
         print(f"  ! {warning}")

@@ -1,180 +1,125 @@
-"""Специальная техника для выполнения работ (автовышка и т. п.) — отдельно от работ и материалов.
-
-Техника — не работа, не материал и не инструмент: это машина, которая нужна, чтобы работу можно
-было выполнить (доступ к светильнику на высокой опоре). Поэтому она не попадает в materials и
-в подбор товаров, а выводится отдельным необязательным блоком сметы equipment_requirements.
-
-Что известно по данным проекта:
-    - в справочнике ПЗР нет позиций на эксплуатацию машин и механизмов, аренду или подачу техники;
-    - цена каждой расценки ПЗР — только труд (трудозатраты × стоимость чел.-ч), стоимость машин
-      в неё не входит (например, 2-221 «Смена ламп в светильниках наружного освещения с приставных
-      лестниц» — 0,5 чел.-ч × 1500 руб.);
-    - в прайсах поставщиков аренды автовышки нет.
-Стоимость техники считается по тарифу владельца (price_equipment; по умолчанию 9 000 руб. за 1 шт —
-см. EstimatorSettings.aerial_platform_tariff_rub): названная в заявке или осмотре и вероятная при работе
-на опоре/столбе — в итог сметы, прочая вероятная (высота, фасад) — в предварительную сумму. Без тарифа требование выводится с pricing_status «not_priced». Если в справочнике появится расценка,
-в наименовании или составе которой уже есть техника, требование помечается «included_in_rate» —
-без второй оплаты.
-
-Правила (по работе сметы и тексту заявки, без вызова модели). Если в заявке несколько дефектов,
-признаки берутся только из описания дефекта: общий текст заявки не переносит технику на соседний дефект.
-    - в описании или дефекте прямо названа техника («автовышка», «АГП», «люлька») — требование
-      установлено по данным заявки (needs_human_confirmation = False);
-    - работа по освещению, и в тексте есть признак высоты или наружной опоры («столб», «опора»,
-      «высота», «фасад») — требование вероятно, нужна проверка (needs_human_confirmation = True);
-    - работа по освещению на улице без признаков высоты («фонарь», «наружное освещение») — требования
-      нет, только предупреждение проверить способ доступа: одного слова «фонарь» недостаточно;
-    - остальные работы — ничего.
-Для «Ремонтных работ» (1-282) наименование ничего не говорит о работе, поэтому признак «работа по
-освещению» берётся из описания самого дефекта (иначе автовышка терялась, когда работа ушла в fallback).
-Количество (машино-часы, смены) не известно и не выдумывается: quantity и unit — None.
-Запись осмотра мастера (inspection) учитывается как текст дефекта: техника, названная в осмотре, —
-status «confirmed»; рабочая высота («автовышка 15–20 м») сохраняется как working_height_m строкой.
-Порог высоты, с которого автовышка обязательна, не задаётся: это правило владельца процесса / охраны труда.
-"""
+"""Доступ к месту ремонта и расчёт отдельного выезда техники без вызова модели."""
 
 import re
 from decimal import Decimal
 
-# Код «Ремонтных работ» (см. candidates.UNIVERSAL_WORK_ID; здесь без импорта, чтобы модуль не зависел от RAG).
-UNIVERSAL_WORK_ID = "1-282"
+from llm.estimator.equipment_catalog import AERIAL_PLATFORM
 
-AERIAL_PLATFORM = {
-    "resource_type": "machinery",
-    "name": "Автовышка",
-    "technical_name": "Автогидроподъёмник (АГП) с рабочей платформой",
-}
-_EXPLICIT = re.compile(r"автовышк|автогидроподъ|\bагп\b|люльк", re.IGNORECASE)
-_HEIGHT = re.compile(r"столб|опор[аеуыо]|высот|фасад|кровл", re.IGNORECASE)
-# Рабочая высота рядом с названием техники: «автовышка 15-20 м», «АГП 18 м».
-_WORKING_HEIGHT = re.compile(r"(?:автовышк|автогидроподъ|\bагп\b|люльк)\w*\D{0,15}?(\d+(?:[.,]\d+)?"
-                             r"(?:\s*[-–—]\s*\d+(?:[.,]\d+)?)?)\s*м\b", re.IGNORECASE)
-_OUTDOOR = re.compile(r"фонар|уличн|наружн|придомов|во дворе", re.IGNORECASE)
-# Работа на опоре или столбе: вероятная автовышка входит в итог сметы (решение владельца, 06.11.2026).
-_POLE = re.compile(r"столб|опор[аеуыо]", re.IGNORECASE)
-_LIGHTING_WORK = re.compile(r"ламп|светильник|прожектор|освещени", re.IGNORECASE)
+_EXPLICIT = re.compile(AERIAL_PLATFORM["match"], re.I)
+_POLE = re.compile(r"\b(?:столб(?:а|е|у|ом|ы|ов|ах|ам|ами)?|опор(?:а|е|у|ой|ы|ах|ам|ами)?)\b", re.I)
+_OUTDOOR = re.compile(r"фонар|уличн|наружн|придомов|во дворе", re.I)
+_LIGHTING_WORK = re.compile(r"ламп|светильник|прожектор|освещени|фонар", re.I)
+_LEVEL = r"(?:\d{1,2}(?:-?(?:м|ым|им|го|й))?|(?:перв|втор|трет|четв[её]рт|пят|шест|седьм|восьм|девят|десят)\w*)"
+_BETWEEN = re.compile(
+    rf"\bмежду\s+(?:этажами\b|{_LEVEL}\s*(?:этаж\w*\s*)?(?:и|[-–—/])\s*{_LEVEL}\s*этаж\w*)"
+    rf"|\bмежэтаж\w*|\b(?:на\s+)?уровне\s+{_LEVEL}\s*этаж\w*", re.I)
+_METRES = re.compile(
+    r"(?:на\s+высоте|высот[аыеуой]+|отметк[ае])\s*(?:около|до|от|более|примерно)?\s*[:=+]?\s*"
+    r"(\d+(?:[.,]\d+)?)\s*(?:м\b|метр\w*)"
+    r"|(\d+(?:[.,]\d+)?)\s*(?:м\b|метр\w*)\s+(?:над|от)\s+(?:земл|пол|площадк)", re.I)
+_HEIGHT = re.compile(r"\b(?:высот\w*|фасад\w*|кровл\w*|карниз\w*|под потолком|над лестниц\w*|над (?:лестничным )?прол[её]том|"
+                     r"над (?:лестничным )?маршем|не дотянуться|не достать|люльк\w*|вышк\w*[- ]тур\w*)", re.I)
+_WORKING_HEIGHT = re.compile(
+    rf"(?:{_EXPLICIT.pattern})\w*\D{{0,15}}?(\d+(?:[.,]\d+)?(?:\s*[-–—]\s*\d+(?:[.,]\d+)?)?)\s*м\b", re.I)
+_NEGATIVE = re.compile(
+    rf"\bбез\s+(?:использования\s+)?(?:{_EXPLICIT.pattern})|"
+    rf"(?:{_EXPLICIT.pattern})\w*\s+(?:здесь\s+)?не\s+(?:нуж|треб|подъед|проед|использ|подход)|"
+    rf"не\s+(?:нуж\w*|треб\w*|использ\w*)\s+(?:{_EXPLICIT.pattern})|"
+    r"нет\s+(?:места для )?подъезда\b|подъезд[а]?\s+(?:невозмож|нет)|нет доступа для техники|невозможно подъехать", re.I)
+_QUESTION = re.compile(r"(?:нуж\w*|треб\w*)\s+ли\b|возможно|под вопросом|\?", re.I)
+ACCESS_QUESTION = ("Какова высота точки работ от площадки, откуда к ней можно подойти, "
+                   "какой способ доступа подтвердил мастер и возможен ли подъезд техники?")
 
 
-def _quote(text: str, pattern: re.Pattern) -> str:
-    """Фрагмент текста вокруг первого совпадения — основание требования для сметчика."""
-    match = pattern.search(text)
-    if not match:
-        return ""
-    start, end = max(0, match.start() - 40), min(len(text), match.end() + 40)
-    return text[start:end].strip()
+def access_review(text: str) -> dict | None:
+    """Сигнал к осмотру для любой работы. Номер этажа не задаёт рабочую высоту."""
+    metres = _METRES.search(text)
+    between = _BETWEEN.search(text)
+    if not (metres or between or _HEIGHT.search(text) or _POLE.search(text) or _EXPLICIT.search(text)):
+        return None
+    return {"needs_review": True, "height_m": (metres[1] or metres[2]).replace(",", ".") if metres else None,
+            "location_hint": between[0] if between else None, "question": ACCESS_QUESTION}
 
 
 def equipment_requirements(works: list[dict], findings: dict[str, dict], description: str,
                            inspection: str = "") -> tuple[list[dict], list[str]]:
-    """Определяет технику для основных работ сметы.
-
-    Принимает:
-        works — основные строки работ сметы (work_id, name, composition, finding_id);
-        findings — {finding_id: {"object_name", "visible_issue"}} из этапа 1;
-        description — текст заявки;
-        inspection — запись осмотра мастера ("" — осмотра нет).
-    Возвращает: (требования к технике — по одному на дефект, предупреждения для сметчика).
-    """
-    requirements: list[dict] = []
-    warnings: list[str] = []
-    seen: set[str] = set()
-    for line in works:
-        finding_id = line["finding_id"]
-        if finding_id in seen:
-            continue
-        finding = findings.get(finding_id, {})
+    """Одно требование на дефект. Стоимость высотного доступа без выбранного способа неизвестна."""
+    requirements, warnings = [], []
+    source = f"{description} {inspection}"
+    single = len(findings) <= 1
+    for fid, finding in findings.items():
         own = f"{finding.get('object_name', '')} {finding.get('visible_issue', '')}"
-        # Текст заявки общий для всех дефектов: при нескольких дефектах признаки высоты берутся только
-        # из описания самого дефекта, чтобы техника не перешла на соседний дефект.
-        text = f"{description} {inspection} {own}" if len(findings) <= 1 else own
-        work_text = f"{line['name']} {line.get('composition') or ''}"
-        if line["work_id"] == UNIVERSAL_WORK_ID:
-            work_text += f" {own}"
-        named_in_request = len(findings) > 1 and _EXPLICIT.search(f"{description} {inspection}")
-        if _EXPLICIT.search(text):
-            confirmed, evidence = False, f"В заявке названа техника: «{_quote(text, _EXPLICIT)}»"
-        elif named_in_request and _LIGHTING_WORK.search(work_text) and (_HEIGHT.search(own) or _OUTDOOR.search(own)):
-            confirmed, evidence = True, (f"В заявке названа техника («{_quote(description, _EXPLICIT)}»), "
-                                         "к какому дефекту она относится, не указано — проверьте.")
-        elif _LIGHTING_WORK.search(work_text) and _HEIGHT.search(text):
-            confirmed, evidence = True, (f"Работа по освещению, в заявке признак высоты: «{_quote(text, _HEIGHT)}». "
-                                         "Нужна ли автовышка, зависит от высоты и доступа — проверьте.")
-        elif _LIGHTING_WORK.search(work_text) and _OUTDOOR.search(text):
-            warnings.append(f"Для {finding_id} (наружное освещение) способ доступа не определён — "
-                            "проверьте, нужна ли автовышка.")
+        text = f"{source} {own}" if single else own
+        lines = [w for w in works if w["finding_id"] == fid]
+        if not lines:
             continue
+
+        def work_text(line):
+            return f"{line['name']} {line.get('composition') or ''}"
+
+        included = next((w for w in lines if _EXPLICIT.search(work_text(w))), None)
+        lighting = next((w for w in lines if _LIGHTING_WORK.search(
+            own if w["work_id"] == "1-282" else work_text(w))), None)
+        line = included or lighting or lines[0]
+        on_pole = bool(lighting and _POLE.search(text))
+        # Упоминание только в пересказе модели не подтверждает заказ машины.
+        explicit = _EXPLICIT.search(source) and (single or _EXPLICIT.search(own))
+        statement = inspection if _EXPLICIT.search(inspection) else description
+        if _NEGATIVE.search(source) or (explicit and _QUESTION.search(statement)):
+            if explicit or on_pole or access_review(text):
+                warnings.append(f"Для {fid} уточните способ доступа и необходимость техники. Выезд не начислен.")
+            continue
+        if explicit:
+            evidence = "Автовышка указана в тексте заявки или осмотра."
+        elif on_pole:
+            evidence = "Освещение на опоре. Необходимость выезда требует подтверждения."
+        elif lighting and re.search(r"фасад|кровл", text, re.I) and not _BETWEEN.search(text):
+            evidence = "Наружное освещение на фасаде или кровле. Проверьте доступ."
         else:
+            if lighting and _OUTDOOR.search(text):
+                warnings.append(f"Для {fid} способ доступа к наружному освещению неизвестен. Проверьте, нужна ли автовышка.")
             continue
-        seen.add(finding_id)
-        included = bool(_EXPLICIT.search(work_text))
-        height = _WORKING_HEIGHT.search(text)
+        height = _WORKING_HEIGHT.search(statement) if explicit else None
         requirements.append({
-            **AERIAL_PLATFORM,
-            "finding_id": finding_id,
-            "work_id": line["work_id"],
-            "purpose": f"Доступ для работы «{line['name'][:80]}»",
-            "evidence": evidence,
-            "quantity": None,
-            "unit": None,
+            **{k: AERIAL_PLATFORM[k] for k in ("name", "technical_name", "resource_type")},
+            "equipment_code": "aerial_platform", "finding_id": fid, "work_id": line["work_id"],
+            "purpose": f"Доступ для работы «{line['name'][:80]}»", "evidence": evidence,
+            "quantity": None, "unit": None, "on_pole": on_pole,
             "pricing_status": "included_in_rate" if included else "not_priced",
-            "needs_human_confirmation": confirmed,
-            # confirmed — техника прямо названа в заявке или осмотре; probable — нужна проверка.
-            "status": "probable" if confirmed else "confirmed",
-            "working_height_m": height.group(1).replace(" ", "") if height else None,
-            # Работа на опоре/столбе: без автовышки её не выполнить — стоимость идёт в итог, даже если
-            # техника в заявке прямо не названа (решение владельца, 06.11.2026).
-            "on_pole": bool(_POLE.search(text)),
+            "needs_human_confirmation": not explicit, "status": "confirmed" if explicit else "probable",
+            "working_height_m": height[1].replace(" ", "") if height else None,
         })
         if not included:
-            warnings.append(f"Требуется техника: {AERIAL_PLATFORM['name']} ({AERIAL_PLATFORM['technical_name']}) "
-                            f"для {finding_id}; стоимость и единица тарификации не определены — в ПЗР и прайсах "
-                            "нет позиции, нужен тариф/договор. В итог сметы не включена.")
+            warnings.append(f"Для {fid} требуется проверка тарифа автовышки, стоимость и единица тарификации не определены.")
     return requirements, warnings
 
 
-def price_equipment(result: dict, tariff_rub: Decimal | None, unit: str = "смена",
+def price_equipment(result: dict, tariff_rub: Decimal | None, unit: str = "шт",
                     units_per_order: Decimal = Decimal(1)) -> dict:
-    """Включает технику в суммы сметы по тарифу из настроек (эксперимент B9).
-
-    Тарифа в ПЗР и прайсах нет, поэтому он задаётся владельцем (AERIAL_PLATFORM_TARIFF_RUB).
-    Пока он не задан (None), смета не меняется — как раньше, pricing_status «not_priced».
-    С тарифом в подтверждённую сумму total_rub входит техника, прямо названная в заявке или осмотре
-    (status «confirmed»), и вероятная при работе на опоре или столбе (on_pole); остальная вероятная
-    (высота, фасад, кровля) — только в предварительную total_with_review_rub, как материалы REVIEW. Включённая в расценку (included_in_rate)
-    второй раз не оплачивается.
-
-    Принимает:
-        result — смета (изменяется на месте);
-        tariff_rub — цена за единицу тарификации или None;
-        unit — единица тарификации («смена», «час», «рейс»);
-        units_per_order — сколько единиц на одно требование (минимальный заказ).
-    Возвращает: ту же смету с полями resources_total_rub и resources_review_total_rub.
-    """
+    """Один выезд на заявку. Подтверждённое требование и освещение на опоре входят в итог."""
     from llm.estimator.estimate import money
 
-    requirements = result.get("equipment_requirements") or []
-    if tariff_rub is None or not requirements:
+    entries = [r for r in result.get("equipment_requirements", [])
+               if r["pricing_status"] == "not_priced" and r.get("equipment_code", "aerial_platform") == "aerial_platform"]
+    if tariff_rub is None or not entries:
         return result
-    confirmed = review = Decimal(0)
-    for item in requirements:
-        if item["pricing_status"] == "included_in_rate":
-            continue
-        amount = tariff_rub * units_per_order
-        item.update(quantity=str(units_per_order), unit=unit, unit_price_rub=money(tariff_rub),
-                    amount_rub=money(amount), pricing_status="priced_by_tariff")
-        if item["status"] == "confirmed" or item.get("on_pole"):
-            confirmed += amount
-        else:
-            review += amount
-    base = Decimal(result["total_rub"]) if result.get("total_rub") is not None else Decimal(0)
-    with_review = (Decimal(result["total_with_review_rub"]) if result.get("total_with_review_rub") is not None
-                   else base)
-    result.update(
-        resources_total_rub=money(confirmed),
-        resources_review_total_rub=money(review),
-        total_rub=money(base + confirmed),
-        total_with_review_rub=money(with_review + confirmed + review),
-    )
-    # Предупреждение «стоимость не определена» больше не относится к технике с тарифом.
+    if tariff_rub <= 0 or units_per_order <= 0 or not unit.strip():
+        raise ValueError("Требуются положительные цена, количество и единица тарифа")
+    item = max(entries, key=lambda r: (r["status"] == "confirmed", bool(r.get("on_pole"))))
+    confirmed = item["status"] == "confirmed" or bool(item.get("on_pole"))
+    amount = Decimal(money(tariff_rub * units_per_order))
+    item.update(quantity=str(units_per_order), unit=unit, unit_price_rub=money(tariff_rub),
+                amount_rub=money(amount), pricing_status="priced_by_tariff", included_in_total=confirmed)
+    for extra in entries:
+        if extra is not item:
+            extra.update(pricing_status="shared_order", shared_with=item["finding_id"], included_in_total=False)
+    base = Decimal(result.get("total_rub") or 0)
+    with_review = Decimal(result.get("total_with_review_rub") or base)
+    result.update(resources_total_rub=money(amount if confirmed else Decimal(0)),
+                  resources_review_total_rub=money(Decimal(0) if confirmed else amount),
+                  total_rub=money(base + amount if confirmed else base),
+                  total_with_review_rub=money(with_review + amount))
     result["warnings"] = [w for w in result["warnings"] if "стоимость и единица тарификации не определены" not in w]
+    if len(entries) > 1:
+        result["warnings"].append("Учтён один выезд автовышки для нескольких дефектов. Проверьте число выездов.")
     return result
